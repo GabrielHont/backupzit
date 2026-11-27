@@ -32,3 +32,8 @@ Changes made by Unirea Cloud, starting 7 November 2026:
   a "Source code" link in the console footer and on signed-out pages, and
   `source_url` in `GET /api/v1/status`. Modified builds set it with
   `-ldflags "-X main.sourceURL=<repository>"`; the default is upstream.
+- Faster backups: packs upload in the background, up to four at once, while
+  reading and compression go on; blobs compress in parallel (up to four
+  encoders), and Windows image backups store each partition's blocks with
+  several workers behind a single front-to-back reader. Flush waits for the
+  uploads before it, Close stops the rest, and a failed upload fails the run.

@@ -287,28 +287,23 @@ func imagePartition(ctx context.Context, r *repo.Repository, disk *os.File, p Pa
 		pi.Method = "full"
 	}
 
-	ids := make([]repo.ID, pi.Blocks)
-	buf := make([]byte, BlockSize)
-	for i := uint64(0); i < pi.Blocks; i++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n := min(uint64(BlockSize), p.Length-i*BlockSize)
-		if used != nil && !used[i] {
-			progress(n)
-			continue
-		}
-		if _, err := src.ReadAt(buf[:n], int64(i*BlockSize)); err != nil {
-			return fmt.Errorf("read block %d at %d: %w", i, i*BlockSize, err)
-		}
-		id, _, err := r.SaveBlob(ctx, repo.DataBlob, buf[:n])
-		if err != nil {
-			return err
-		}
-		ids[i] = id
-		pi.StoredBytes += n
-		progress(n)
+	// One reader front to back, several workers compressing and storing.
+	ids, stored, err := saveBlocks(ctx, imageWorkers(), p.Length, BlockSize, used,
+		func(buf []byte, off int64) error {
+			if _, err := src.ReadAt(buf, off); err != nil {
+				return fmt.Errorf("read block %d at %d: %w", off/BlockSize, off, err)
+			}
+			return nil
+		},
+		func(ctx context.Context, data []byte) (repo.ID, error) {
+			id, _, err := r.SaveBlob(ctx, repo.DataBlob, data)
+			return id, err
+		},
+		progress)
+	if err != nil {
+		return err
 	}
+	pi.StoredBytes += stored
 	pi.Maps, err = r.SaveBlockMap(ctx, ids)
 	return err
 }

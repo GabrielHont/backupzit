@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +29,14 @@ const DefaultPackSize = 16 << 20
 // indexFlushPacks writes an intermediate index after this many packs so an
 // interrupted backup does not leave too much unindexed data behind.
 const indexFlushPacks = 32
+
+// uploadsInFlight is how many packs upload at once (Unirea fork, 27 November
+// 2026). One upload at a time, with reading and compression stopped while it
+// ran, kept a first image copy at 12 MB/s whatever the line: the computer
+// waited on the storage and the storage on the computer. Now reading and
+// compression go on while up to this many packs upload; memory grows by as
+// many packs (16 MiB each).
+const uploadsInFlight = 4
 
 // Config is stored unencrypted at "config". For encrypted repositories the
 // chunker polynomial is kept in the key file instead.
@@ -61,6 +70,29 @@ type Repository struct {
 	unindexed  []indexPack // packs uploaded since the last index write
 	stats      WriteStats
 	noCompress bool // store new blobs uncompressed (SetCompression("off"))
+
+	// changed is signalled (with mu) when an upload ends or a reserved blob
+	// reaches the pack.
+	changed *sync.Cond
+	// uploading counts the packs being uploaded in the background. A pack
+	// is closed only when an upload is free, so none waits closed.
+	uploading int
+	// inflight holds the numbers of the uploads running; lastUpload is the
+	// number of the latest one. Flush waits only for those started before.
+	inflight   map[uint64]struct{}
+	lastUpload uint64
+	// reserving holds the numbers of the new blobs being compressed outside
+	// the lock, not yet in the pack; lastReserve is the latest number. Flush
+	// waits for those reserved before it began.
+	reserving   map[uint64]struct{}
+	lastReserve uint64
+	// upErr is the first failed upload; every later write returns it.
+	upErr error
+	// closed: Close was called; no more uploads start.
+	closed bool
+	// stopUploads cancels the background uploads (Close).
+	uploadsDone context.Context
+	stopUploads context.CancelFunc
 }
 
 // WriteStats counts what this session wrote to the backend.
@@ -175,7 +207,7 @@ func newRepository(be backend.Backend, cfg Config, polStr string, key []byte) (*
 	if cfg.PackSize <= 0 {
 		cfg.PackSize = DefaultPackSize
 	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(encoders()))
 	if err != nil {
 		return nil, err
 	}
@@ -193,17 +225,64 @@ func newRepository(be backend.Backend, cfg Config, polStr string, key []byte) (*
 			return nil, err
 		}
 	}
-	return &Repository{
-		aead:    aead,
-		be:      be,
-		cfg:     cfg,
-		pol:     pol,
-		idx:     newIndex(),
-		enc:     enc,
-		dec:     dec,
-		pack:    &packBuilder{},
-		pending: map[BlobHandle]struct{}{},
-	}, nil
+	r := &Repository{
+		aead:      aead,
+		be:        be,
+		cfg:       cfg,
+		pol:       pol,
+		idx:       newIndex(),
+		enc:       enc,
+		dec:       dec,
+		pack:      &packBuilder{},
+		pending:   map[BlobHandle]struct{}{},
+		inflight:  map[uint64]struct{}{},
+		reserving: map[uint64]struct{}{},
+	}
+	r.changed = sync.NewCond(&r.mu)
+	r.uploadsDone, r.stopUploads = context.WithCancel(context.Background())
+	return r, nil
+}
+
+var errClosed = errors.New("repository closed")
+
+// closeWait bounds how long Close waits for cancelled uploads: SFTP and SMB
+// uploads ignore cancellation and stop only when the connection closes.
+const closeWait = 30 * time.Second
+
+// anyUpTo reports whether set holds a number up to n.
+func anyUpTo(set map[uint64]struct{}, n uint64) bool {
+	for v := range set {
+		if v <= n {
+			return true
+		}
+	}
+	return false
+}
+
+// encoders is how many blobs compress at once, for callers saving from
+// several goroutines (image backups). Each one holds its own state (34 MiB
+// at the "max" level), so they are few.
+func encoders() int { return min(4, max(1, runtime.GOMAXPROCS(0))) }
+
+// waitLocked waits, with mu held, while busy reports true, or until ctx
+// ends.
+func (r *Repository) waitLocked(ctx context.Context, busy func() bool) error {
+	if !busy() {
+		return nil
+	}
+	stop := context.AfterFunc(ctx, func() {
+		r.mu.Lock()
+		r.changed.Broadcast()
+		r.mu.Unlock()
+	})
+	defer stop()
+	for busy() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		r.changed.Wait()
+	}
+	return nil
 }
 
 func (r *Repository) Config() Config                 { return r.cfg }
@@ -244,63 +323,143 @@ func (r *Repository) loadIndex(ctx context.Context) error {
 }
 
 // SaveBlob stores data unless an identical blob already exists. It returns
-// the blob ID and whether new data was written.
+// the blob ID and whether new data was written. It is safe to call from
+// several goroutines: compression and encryption run outside the lock, so
+// they run in parallel. data is not kept after SaveBlob returns.
 func (r *Repository) SaveBlob(ctx context.Context, t BlobType, data []byte) (ID, bool, error) {
 	id := Hash(data)
 	h := BlobHandle{Type: t, ID: id}
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if r.upErr != nil {
+		err := r.upErr
+		r.mu.Unlock()
+		return id, false, err
+	}
+	if r.closed {
+		r.mu.Unlock()
+		return id, false, errClosed
+	}
 	if _, ok := r.pending[h]; ok || r.idx.Has(h) {
 		r.stats.DupBlobs++
+		r.mu.Unlock()
 		return id, false, nil
 	}
+	// Reserved: the same data saved meanwhile counts as a duplicate, and
+	// Flush waits until it is in the pack.
+	r.pending[h] = struct{}{}
+	r.lastReserve++
+	res := r.lastReserve
+	r.reserving[res] = struct{}{}
+	enc, noCompress := r.enc, r.noCompress
+	r.mu.Unlock()
 
 	var stored []byte
-	if !r.noCompress {
-		stored = r.enc.EncodeAll(data, nil)
+	if !noCompress {
+		stored = enc.EncodeAll(data, nil)
 	}
 	rawLen := len(data)
-	if r.noCompress || len(stored) >= len(data) {
+	if noCompress || len(stored) >= len(data) {
 		stored, rawLen = data, 0
 	}
 	stored = r.seal(stored)
-	r.pack.add(t, id, stored, rawLen)
-	r.pending[h] = struct{}{}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pack.add(t, id, stored, rawLen) // copies stored
+	delete(r.reserving, res)
+	r.changed.Broadcast()
 	r.stats.NewBlobs++
 	r.stats.RawBytes += uint64(len(data))
 	r.stats.StoredBytes += uint64(len(stored))
 
 	if r.pack.size() >= r.cfg.PackSize {
-		if err := r.flushPackLocked(ctx); err != nil {
+		if err := r.flushPackLocked(ctx, true); err != nil {
 			return id, true, err
 		}
 	}
 	return id, true, nil
 }
 
-func (r *Repository) flushPackLocked(ctx context.Context) error {
-	if len(r.pack.blobs) == 0 {
+// flushPackLocked waits (releasing the lock) for a free upload, then closes
+// the current pack and uploads it in the background. With whenFull (saves)
+// it does nothing if the pack is no longer full by then: another save sent
+// it. Its blobs stay pending until the upload ends; they are then indexed.
+// A failed upload is returned by every later write and by Flush. Giving up
+// the wait (ctx ended) leaves the pack open and the repository usable.
+//
+// The upload outlives ctx's cancellation (keeping its values, such as the
+// speed limiter): callers save under contexts that end with a partition or
+// a folder, while the pack holds data of the whole run. Close stops it.
+func (r *Repository) flushPackLocked(ctx context.Context, whenFull bool) error {
+	if r.upErr != nil {
+		return r.upErr
+	}
+	if r.closed {
+		return errClosed
+	}
+	if err := r.waitLocked(ctx, func() bool { return r.uploading >= uploadsInFlight && r.upErr == nil }); err != nil {
+		return err
+	}
+	if r.upErr != nil {
+		return r.upErr
+	}
+	if r.closed {
+		return errClosed
+	}
+	if len(r.pack.blobs) == 0 || (whenFull && r.pack.size() < r.cfg.PackSize) {
 		return nil
 	}
 	data, packID, blobs, err := r.pack.finish(r.seal)
 	if err != nil {
 		return err
 	}
-	if err := r.be.Save(ctx, packName(packID), data); err != nil {
-		return fmt.Errorf("upload pack %s: %w", packID.Short(), err)
+	r.pack = &packBuilder{}
+	r.uploading++
+	r.lastUpload++
+	seq := r.lastUpload
+	r.inflight[seq] = struct{}{}
+	uctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(r.uploadsDone, cancel)
+	go func() {
+		defer cancel()
+		defer stop()
+		r.uploadPack(uctx, seq, packID, data, blobs)
+	}()
+	if len(r.unindexed) >= indexFlushPacks {
+		return r.writeIndexLocked(ctx)
+	}
+	return nil
+}
+
+func (r *Repository) uploadPack(ctx context.Context, seq uint64, packID ID, data []byte, blobs []PackedBlob) {
+	r.mu.Lock()
+	failed := r.upErr != nil // the run fails anyway: nothing more is sent
+	r.mu.Unlock()
+	var err error
+	if !failed {
+		err = r.be.Save(ctx, packName(packID), data)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.uploading--
+	delete(r.inflight, seq)
+	r.changed.Broadcast()
+	if failed {
+		return
+	}
+	if err != nil {
+		if r.upErr == nil {
+			r.upErr = fmt.Errorf("upload pack %s: %w", packID.Short(), err)
+		}
+		return
 	}
 	r.idx.addPack(packID, blobs)
 	for _, b := range blobs {
 		delete(r.pending, BlobHandle{Type: b.Type, ID: b.ID})
 	}
 	r.unindexed = append(r.unindexed, indexPack{ID: packID, Blobs: blobs})
-	r.pack = &packBuilder{}
 	r.stats.PacksUploaded++
-	if len(r.unindexed) >= indexFlushPacks {
-		return r.writeIndexLocked(ctx)
-	}
-	return nil
 }
 
 func (r *Repository) writeIndexLocked(ctx context.Context) error {
@@ -314,13 +473,27 @@ func (r *Repository) writeIndexLocked(ctx context.Context) error {
 	return nil
 }
 
-// Flush uploads the current pack and writes an index for all new packs.
-// It must be called before a snapshot referencing new blobs is saved.
+// Flush uploads the current pack, waits for it and the uploads before it and
+// writes an index for all new packs. It must be called before a snapshot referencing
+// new blobs is saved.
 func (r *Repository) Flush(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.flushPackLocked(ctx); err != nil {
+	// Saves begun meanwhile are not waited for: they could go on forever.
+	reservedTo := r.lastReserve
+	if err := r.waitLocked(ctx, func() bool { return anyUpTo(r.reserving, reservedTo) }); err != nil {
 		return err
+	}
+	if err := r.flushPackLocked(ctx, false); err != nil {
+		return err
+	}
+	// Uploads started by saves going on meanwhile are not waited for.
+	upTo := r.lastUpload
+	if err := r.waitLocked(ctx, func() bool { return anyUpTo(r.inflight, upTo) }); err != nil {
+		return err
+	}
+	if r.upErr != nil {
+		return r.upErr
 	}
 	return r.writeIndexLocked(ctx)
 }
@@ -558,11 +731,44 @@ func (r *Repository) LoadTree(ctx context.Context, id ID) (*Tree, error) {
 	return &t, nil
 }
 
-// Close releases resources. It does not flush.
+// Close releases resources. It does not flush: uploads still running (the
+// run failed or was stopped before Flush) are cancelled and waited for.
+//
+// Uploads that ignore cancellation (SFTP, SMB) end when the backend closes,
+// so the backend is closed first; Close waits at most closeWait in all.
+// Saves after Close fail.
 func (r *Repository) Close() error {
-	_ = r.enc.Close()
-	r.dec.Close()
-	return r.be.Close()
+	if r.stopUploads == nil {
+		_ = r.enc.Close()
+		r.dec.Close()
+		return r.be.Close()
+	}
+	r.mu.Lock()
+	r.closed = true
+	r.mu.Unlock()
+	r.stopUploads()
+	wait, cancel := context.WithTimeout(context.Background(), closeWait)
+	defer cancel()
+	// SMB closes over the network: an unanswering server must not hold the
+	// agent either.
+	beClosed := make(chan error, 1)
+	go func() { beClosed <- r.be.Close() }()
+	var err error
+	select {
+	case err = <-beClosed:
+	case <-wait.Done():
+		err = fmt.Errorf("close %s: %w", r.be.Location(), wait.Err())
+	}
+	r.mu.Lock()
+	_ = r.waitLocked(wait, func() bool { return r.uploading > 0 })
+	left := r.uploading
+	r.mu.Unlock()
+	if left == 0 {
+		// Callers close once their saves are over.
+		_ = r.enc.Close()
+		r.dec.Close()
+	}
+	return err
 }
 
 // saveIndexFile writes an index file for packs and returns its name.
@@ -622,7 +828,7 @@ func (r *Repository) SetCompression(level string) error {
 	default:
 		return fmt.Errorf("unknown compression level %q", level)
 	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(lvl), zstd.WithEncoderConcurrency(1))
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(lvl), zstd.WithEncoderConcurrency(encoders()))
 	if err != nil {
 		return err
 	}
