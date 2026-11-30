@@ -377,6 +377,8 @@ type apiRun struct {
 	// VMRestore: how a vm-restore run restores (Unirea portal: what a failure
 	// may have touched).
 	VMRestore *apiRunVMRestore `json:"vm_restore,omitempty"`
+	// Progress of a running run as its agent reports it (Unirea portal).
+	Progress *apiRunProgress `json:"progress,omitempty"`
 }
 
 func toAPIAgent(a Agent) apiAgent {
@@ -512,7 +514,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		list, err := s.store.ListRuns(r.Context(), RunFilter{JobID: job, AgentID: agent, Limit: limit, BeforeID: before, Status: q.Get("status"), OrderByID: true})
 		out := []apiRun{}
 		for _, x := range list {
-			out = append(out, toAPIRunJSON(x))
+			j := toAPIRunJSON(x)
+			j.Progress = s.apiProgress(r.Context(), x)
+			out = append(out, j)
 		}
 		return out, err
 	}))
@@ -525,7 +529,9 @@ func (s *Server) registerAPI(mux *http.ServeMux) {
 		if err != nil {
 			return nil, err
 		}
-		return toAPIRunJSON(x), nil
+		j := toAPIRunJSON(x)
+		j.Progress = s.apiProgress(r.Context(), x)
+		return j, nil
 	}))
 	mux.HandleFunc("POST /api/v1/runs/{id}/cancel", s.api(PermRun, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		id, err := pathInt(r, "id")

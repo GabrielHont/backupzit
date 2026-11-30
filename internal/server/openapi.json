@@ -3656,6 +3656,37 @@
                 "type": "string"
               }
             }
+          },
+          "progress": {
+            "type": "object",
+            "description": "Unirea fork, running runs whose agent reported progress: bytes and files done, the total when known, the percentage (-1 if not known; estimated for file backups from the job's previous backup), the speed over the last minutes (missing until measured; 0 when nothing went forward) and the estimated seconds left.",
+            "properties": {
+              "done": {
+                "type": "integer"
+              },
+              "total": {
+                "type": "integer"
+              },
+              "files": {
+                "type": "integer"
+              },
+              "percent": {
+                "type": "integer"
+              },
+              "estimated": {
+                "type": "boolean"
+              },
+              "bytes_per_sec": {
+                "type": "integer"
+              },
+              "eta_s": {
+                "type": "integer"
+              },
+              "reported_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
           }
         },
         "required": [
