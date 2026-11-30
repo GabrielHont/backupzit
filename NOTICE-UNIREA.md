@@ -45,3 +45,8 @@ Changes made by Unirea Cloud, starting 7 November 2026:
   file is stored as zeros, so a stale one is never resumed after a restore),
   free clusters inside used blocks are stored as zeros, and the progress
   total is the space really read, not the size of the disk.
+- **Progress of running runs in the REST API** (30 November 2026):
+  `GET /api/v1/runs` and `/runs/{id}` give running runs a `progress` object
+  (bytes and files done, the total when known, the percentage, the speed over
+  the last minutes and the seconds left), so the Unirea portal can show how
+  far a copy is.
