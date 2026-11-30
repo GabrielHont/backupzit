@@ -14,6 +14,11 @@ type PruneOptions struct {
 	RepackUnusedRatio float64
 	// Progress reports phases for logging.
 	Progress func(msg string)
+	// DryRun only counts what would be freed (Unirea fork).
+	DryRun bool
+	// NoRepack keeps packs that are partly used as they are: only packs no
+	// backup uses are deleted (quicker, nothing is rewritten).
+	NoRepack bool
 }
 
 // PruneStats summarises a prune run.
@@ -25,6 +30,13 @@ type PruneStats struct {
 	BlobsRepacked  int    `json:"blobs_repacked"`
 	BytesFreed     uint64 `json:"bytes_freed"`
 	BytesRemaining uint64 `json:"bytes_remaining"`
+	// Unindexed packs are in no index (a backup that stopped before writing
+	// it); their size is in BytesFreed (Unirea fork).
+	PacksUnindexed int    `json:"packs_unindexed,omitempty"`
+	BytesUnindexed uint64 `json:"bytes_unindexed,omitempty"`
+	// With NoRepack: partly used packs kept, and their unused bytes.
+	PacksPartlyUsed int    `json:"packs_partly_used,omitempty"`
+	BytesUnusedKept uint64 `json:"bytes_unused_kept,omitempty"`
 }
 
 // Each calls fn for every indexed blob.
@@ -171,17 +183,36 @@ func (r *Repository) Prune(ctx context.Context, opts PruneOptions) (*PruneStats,
 	for _, p := range onDisk {
 		pi := packs[p]
 		switch {
-		case pi == nil || pi.usedBytes == 0:
-			deletePacks = append(deletePacks, p) // unreferenced or fully unused
-			if pi != nil {
-				st.BytesFreed += pi.totalBytes
+		case pi == nil:
+			deletePacks = append(deletePacks, p) // in no index
+			st.PacksUnindexed++
+			if n, err := r.be.Size(ctx, packName(p)); err == nil && n > 0 {
+				st.BytesUnindexed += uint64(n)
+				st.BytesFreed += uint64(n)
 			}
+		case pi.usedBytes == 0:
+			deletePacks = append(deletePacks, p) // fully unused
+			st.BytesFreed += pi.totalBytes
+		case float64(pi.totalBytes-pi.usedBytes)/float64(pi.totalBytes) >= opts.RepackUnusedRatio && opts.NoRepack:
+			keep = append(keep, indexPack{ID: p, Blobs: pi.blobs})
+			st.BytesRemaining += pi.totalBytes
+			st.PacksPartlyUsed++
+			st.BytesUnusedKept += pi.totalBytes - pi.usedBytes
 		case float64(pi.totalBytes-pi.usedBytes)/float64(pi.totalBytes) >= opts.RepackUnusedRatio:
 			repack = append(repack, p)
 		default:
 			keep = append(keep, indexPack{ID: p, Blobs: pi.blobs})
 			st.BytesRemaining += pi.totalBytes
 		}
+	}
+	if opts.DryRun {
+		for _, p := range repack {
+			pi := packs[p]
+			st.BytesFreed += pi.totalBytes - pi.usedBytes
+			st.BytesRemaining += pi.usedBytes
+		}
+		st.PacksDeleted, st.PacksRepacked = len(deletePacks), len(repack)
+		return st, nil
 	}
 	if len(deletePacks) == 0 && len(repack) == 0 {
 		say("nothing to prune")
