@@ -12,7 +12,7 @@ import (
 )
 
 // TestSaveBlocks: blocks are read in order, used ones stored in parallel at
-// their place, skipped ones left null, progress adds up to the length.
+// their place, skipped ones left null, progress adds up to the stored bytes.
 func TestSaveBlocks(t *testing.T) {
 	const bs = 64
 	length := uint64(10*bs + 17) // last block is short
@@ -48,9 +48,6 @@ func TestSaveBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if progress != length {
-		t.Errorf("progress %d, want %d", progress, length)
-	}
 	var want uint64
 	for i, u := range used {
 		end := min(uint64(i+1)*bs, length)
@@ -66,8 +63,8 @@ func TestSaveBlocks(t *testing.T) {
 			t.Errorf("block %d: wrong data stored", i)
 		}
 	}
-	if stored != want {
-		t.Errorf("stored %d, want %d", stored, want)
+	if stored != want || progress != want {
+		t.Errorf("stored %d, progress %d, want %d", stored, progress, want)
 	}
 	if most.Load() < 2 {
 		t.Errorf("blocks were not stored in parallel (at most %d at once)", most.Load())

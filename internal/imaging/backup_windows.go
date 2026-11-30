@@ -130,11 +130,21 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 		defer snaps.Close()
 	}
 
+	// Open every partition first (Unirea fork): the progress total is then
+	// what will really be read (used space), not the size of the disks.
+	sources := map[[2]int]*partSource{}
+	defer func() {
+		for _, s := range sources {
+			s.close()
+		}
+	}()
 	var total, done uint64
 	for _, disk := range disks {
 		for _, p := range disk.Partitions {
 			if included(opts.Partitions, p.Number) {
-				total += p.Length
+				s := openPartition(p, snaps, addErr)
+				sources[[2]int{disk.Number, p.Number}] = s
+				total += p.Length - s.skipped
 			}
 		}
 	}
@@ -152,7 +162,7 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 		ProgramVersion: opts.Version,
 	}
 	for _, disk := range disks {
-		img, err := imageDisk(ctx, r, disk, opts.Partitions, snaps, progress, addErr, &stats)
+		img, err := imageDisk(ctx, r, disk, opts.Partitions, sources, progress, addErr, &stats)
 		if err != nil {
 			return nil, err
 		}
@@ -168,6 +178,9 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 	}
 	if err := r.Flush(ctx); err != nil {
 		return nil, err
+	}
+	for _, s := range sources {
+		s.close() // before the shadow copies are deleted
 	}
 	if err := snaps.Close(); err != nil {
 		addErr("vss", fmt.Errorf("delete snapshot: %w", err))
@@ -194,7 +207,7 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 
 // imageDisk stores the head (partition table, boot code) and the selected
 // partitions of one disk.
-func imageDisk(ctx context.Context, r *repo.Repository, disk *Disk, parts []int, snaps *vss.Set,
+func imageDisk(ctx context.Context, r *repo.Repository, disk *Disk, parts []int, sources map[[2]int]*partSource,
 	progress func(uint64), addErr func(string, error), stats *repo.SnapshotStats) (repo.DiskImage, error) {
 
 	img := repo.DiskImage{
@@ -226,7 +239,7 @@ func imageDisk(ctx context.Context, r *repo.Repository, disk *Disk, parts []int,
 			img.Partitions = append(img.Partitions, pi)
 			continue
 		}
-		if err := imagePartition(ctx, r, diskF, p, snaps, &pi, progress, addErr); err != nil {
+		if err := imagePartition(ctx, r, diskF, p, sources[[2]int{disk.Number, p.Number}], &pi, progress, addErr); err != nil {
 			return img, fmt.Errorf("disk %d partition %d: %w", disk.Number, p.Number, err)
 		}
 		stats.Files++
@@ -248,50 +261,87 @@ func vssCapable(fs string) bool {
 	return strings.EqualFold(fs, "NTFS") || strings.EqualFold(fs, "ReFS")
 }
 
+// partSource is where a partition is read from (Unirea fork: opened before
+// imaging starts, so the progress total is known).
+type partSource struct {
+	vol     windows.Handle // the shadow copy, or 0 to read the live disk
+	file    *os.File
+	dev     string
+	m       *clusterMap // nil: every block is read as is
+	used    []bool
+	skipped uint64 // bytes never read: free space, page and hibernation files
+}
+
+func (s *partSource) close() {
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+}
+
+func openPartition(p Partition, snaps *vss.Set, addErr func(string, error)) *partSource {
+	label := partitionLabel(repo.PartitionImage{Number: p.Number, MountPoints: p.MountPoints})
+	s := &partSource{}
+	if dev, ok := snaps.Device(p.VolumeGUIDPath); ok {
+		h, err := openDevice(dev, false)
+		if err != nil {
+			addErr(label, fmt.Errorf("open shadow copy, reading live: %w", err))
+		} else {
+			_, _ = ioctl(h, fsctlAllowExtendedDasdIO, nil, 0)
+			s.vol, s.dev, s.file = h, dev, os.NewFile(uintptr(h), "volume")
+		}
+	}
+	if s.vol == 0 || !strings.EqualFold(p.FileSystem, "NTFS") {
+		return s
+	}
+	m, err := readClusterMap(s.vol)
+	if err != nil {
+		addErr(label, fmt.Errorf("cluster bitmap unavailable, imaging all blocks: %w", err))
+		return s
+	}
+	if _, err := freeSkippedFiles(s.dev, m); err != nil {
+		addErr(label, fmt.Errorf("page or hibernation file kept in the image: %w", err))
+	}
+	s.m = m
+	s.used, s.skipped = m.usedBlocks(p.Length, BlockSize)
+	return s
+}
+
 // imagePartition reads one partition block by block and stores it.
-func imagePartition(ctx context.Context, r *repo.Repository, disk *os.File, p Partition, snaps *vss.Set,
+func imagePartition(ctx context.Context, r *repo.Repository, disk *os.File, p Partition, s *partSource,
 	pi *repo.PartitionImage, progress func(uint64), addErr func(string, error)) error {
 
 	pi.Included = true
 	pi.BlockSize = BlockSize
 	pi.Blocks = (p.Length + BlockSize - 1) / BlockSize
 
-	// Choose where to read from: shadow copy, live volume, or raw disk.
-	var src io.ReaderAt = io.NewSectionReader(disk, int64(p.Offset), int64(p.Length)) // #nosec G115 -- length of a small buffer for a Windows API call
+	// Read from the shadow copy, or else from the raw disk.
+	var src io.ReaderAt = io.NewSectionReader(disk, int64(p.Offset), int64(p.Length)) // #nosec G115 -- disk offsets, far below 2^63
 	pi.Source = "live"
-	var volH windows.Handle
-	if dev, ok := snaps.Device(p.VolumeGUIDPath); ok {
-		h, err := openDevice(dev, false)
-		if err != nil {
-			addErr(partitionLabel(*pi), fmt.Errorf("open shadow copy, reading live: %w", err))
-		} else {
-			volH, pi.Source = h, "vss"
-		}
+	if s.vol != 0 {
+		src, pi.Source = s.file, "vss"
 	}
-	if volH != 0 {
-		_, _ = ioctl(volH, fsctlAllowExtendedDasdIO, nil, 0)
-		f := os.NewFile(uintptr(volH), "volume")
-		defer f.Close()
-		src = f
-	}
-
-	// Find allocated blocks for NTFS; read everything otherwise.
-	used, err := usedBlocks(volH, p, pi.Source == "vss" && strings.EqualFold(p.FileSystem, "NTFS"))
-	if err != nil {
-		addErr(partitionLabel(*pi), fmt.Errorf("cluster bitmap unavailable, imaging all blocks: %w", err))
-		used = nil
-	}
-	if used != nil {
+	if s.used != nil {
 		pi.Method = "used-blocks"
 	} else {
 		pi.Method = "full"
 	}
 
+	sal := &salvager{
+		read: func(buf []byte, off int64) error {
+			_, err := src.ReadAt(buf, off)
+			return err
+		},
+		isBad: badMedia,
+	}
 	// One reader front to back, several workers compressing and storing.
-	ids, stored, err := saveBlocks(ctx, imageWorkers(), p.Length, BlockSize, used,
+	ids, stored, err := saveBlocks(ctx, imageWorkers(), p.Length, BlockSize, s.used,
 		func(buf []byte, off int64) error {
-			if _, err := src.ReadAt(buf, off); err != nil {
+			if err := sal.readAt(buf, off); err != nil {
 				return fmt.Errorf("read block %d at %d: %w", off/BlockSize, off, err)
+			}
+			if s.m != nil {
+				s.m.zeroFree(buf, uint64(off)) // #nosec G115 -- offsets in a partition, never negative
 			}
 			return nil
 		},
@@ -303,17 +353,31 @@ func imagePartition(ctx context.Context, r *repo.Repository, disk *os.File, p Pa
 	if err != nil {
 		return err
 	}
+	if len(sal.bad) > 0 {
+		var files []string
+		if s.m != nil {
+			files = filesAt(s.vol, sal.clusters(s.m.size))
+		}
+		addErr(partitionLabel(*pi), errors.New(sal.report(files)))
+	}
 	pi.StoredBytes += stored
 	pi.Maps, err = r.SaveBlockMap(ctx, ids)
 	return err
 }
 
-// usedBlocks returns which BlockSize blocks of an NTFS volume contain
-// allocated clusters, or nil if all blocks must be imaged.
-func usedBlocks(vol windows.Handle, p Partition, ntfs bool) ([]bool, error) {
-	if vol == 0 || !ntfs {
-		return nil, nil
+// badMedia tells a sector the disk cannot read from other read errors.
+func badMedia(err error) bool {
+	for _, e := range []windows.Errno{windows.ERROR_CRC, windows.ERROR_SECTOR_NOT_FOUND, windows.ERROR_READ_FAULT,
+		windows.ERROR_IO_DEVICE, windows.ERROR_DEVICE_HARDWARE_ERROR, windows.ERROR_SEEK, windows.ERROR_GEN_FAILURE} {
+		if errors.Is(err, e) {
+			return true
+		}
 	}
+	return false
+}
+
+// readClusterMap reads the cluster bitmap of an NTFS volume.
+func readClusterMap(vol windows.Handle) (*clusterMap, error) {
 	nv, err := ioctl(vol, fsctlGetNtfsVolumeData, nil, 512)
 	if err != nil {
 		return nil, fmt.Errorf("ntfs volume data: %w", err)
@@ -323,10 +387,7 @@ func usedBlocks(vol windows.Handle, p Partition, ntfs bool) ([]bool, error) {
 	if clusterSize == 0 || BlockSize%clusterSize != 0 {
 		return nil, fmt.Errorf("unsupported cluster size %d", clusterSize)
 	}
-	blocks := (p.Length + BlockSize - 1) / BlockSize
-	used := make([]bool, blocks)
-	perBlock := BlockSize / clusterSize
-
+	m := newClusterMap(totalClusters, clusterSize)
 	var lcn uint64
 	for lcn < totalClusters {
 		in := make([]byte, 8)
@@ -335,13 +396,16 @@ func usedBlocks(vol windows.Handle, p Partition, ntfs bool) ([]bool, error) {
 		if err != nil {
 			return nil, fmt.Errorf("volume bitmap: %w", err)
 		}
+		if len(out) < 16 {
+			return nil, errors.New("volume bitmap: short answer")
+		}
 		start := binary.LittleEndian.Uint64(out[0:8])
 		count := binary.LittleEndian.Uint64(out[8:16])
 		bits := out[16:]
 		avail := min(count, uint64(len(bits))*8)
 		for c := uint64(0); c < avail; c++ {
 			if bits[c/8]&(1<<(c%8)) != 0 {
-				used[(start+c)/perBlock] = true
+				m.set(start + c)
 			}
 		}
 		if avail == 0 {
@@ -349,12 +413,7 @@ func usedBlocks(vol windows.Handle, p Partition, ntfs bool) ([]bool, error) {
 		}
 		lcn = start + avail
 	}
-	// Everything after the last cluster (NTFS keeps its backup boot sector
-	// there) is always imaged.
-	for b := totalClusters * clusterSize / BlockSize; b < blocks; b++ {
-		used[b] = true
-	}
-	return used, nil
+	return m, nil
 }
 
 // ioctlPartial is like ioctl but returns partial output on ERROR_MORE_DATA,

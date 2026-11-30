@@ -37,3 +37,11 @@ Changes made by Unirea Cloud, starting 7 November 2026:
   encoders), and Windows image backups store each partition's blocks with
   several workers behind a single front-to-back reader. Flush waits for the
   uploads before it, Close stops the rest, and a failed upload fails the run.
+- Image backups and failing disks: a block the disk cannot read (media
+  error) is read again in 4 KiB pieces; pieces that still fail are stored as
+  zeros and reported, with the files that own them, as a warning instead of
+  failing the whole copy (it stops past 64 MiB of them). The page, swap and
+  hibernation files are left out of the image (the head of the hibernation
+  file is stored as zeros, so a stale one is never resumed after a restore),
+  free clusters inside used blocks are stored as zeros, and the progress
+  total is the space really read, not the size of the disk.

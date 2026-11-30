@@ -17,9 +17,9 @@ func imageWorkers() int { return min(4, max(2, runtime.GOMAXPROCS(0))) }
 // saveBlocks reads the blocks of a partition of length bytes in order with
 // read and stores the used ones (all of them when used is nil) with n
 // workers. It returns each block's blob ID (null for skipped blocks) and the
-// bytes of the stored blocks. progress gets every block's length once: at
-// once for skipped blocks, after storing for the others; it is never called
-// concurrently. About 2n blocks are held in memory. The first error stops
+// bytes of the stored blocks. progress gets the length of each stored block
+// once it is stored (skipped blocks are not counted: the caller leaves them
+// out of the total); it is never called concurrently. About 2n blocks are held in memory. The first error stops
 // everything and is returned.
 func saveBlocks(ctx context.Context, n int, length, blockSize uint64, used []bool,
 	read func(buf []byte, off int64) error,
@@ -45,12 +45,10 @@ func saveBlocks(ctx context.Context, n int, length, blockSize uint64, used []boo
 		mu.Unlock()
 		cancel()
 	}
-	done := func(size uint64, ok bool) {
+	done := func(size uint64) {
 		mu.Lock()
 		defer mu.Unlock()
-		if ok {
-			stored += size
-		}
+		stored += size
 		if progress != nil {
 			progress(size)
 		}
@@ -76,7 +74,7 @@ func saveBlocks(ctx context.Context, n int, length, blockSize uint64, used []boo
 					fail(err)
 				} else {
 					ids[j.i] = id
-					done(uint64(len(j.buf)), true)
+					done(uint64(len(j.buf)))
 				}
 				free <- j.buf[:cap(j.buf)]
 			}
@@ -90,7 +88,6 @@ reading:
 		}
 		size := min(blockSize, length-i*blockSize)
 		if used != nil && !used[i] {
-			done(size, false)
 			continue
 		}
 		var buf []byte
