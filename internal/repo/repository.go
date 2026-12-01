@@ -302,24 +302,91 @@ func (r *Repository) loadIndex(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list index: %w", err)
 	}
-	for _, n := range names {
-		sealed, err := r.be.Load(ctx, n)
-		if err != nil {
-			return fmt.Errorf("load %s: %w", n, err)
+	// Index files are loaded several at a time: a repository with a few
+	// hundred GB has close to a thousand of them, and one request after
+	// another took minutes over the network, so the first browse of a copy
+	// in the console timed out (Unirea fork, 1 December 2026). They are
+	// added in the listed order, as before: the first copy of a blob wins.
+	type loaded struct {
+		f    indexFile
+		err  error
+		done chan struct{}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	// On an error the loaders are not waited for: a read on a backend that
+	// ignores cancellation (SFTP, SMB) could hold Open up indefinitely. They
+	// only fill their own slot and stop at the next file.
+	defer cancel()
+	slots := make([]loaded, len(names))
+	for i := range slots {
+		slots[i].done = make(chan struct{})
+	}
+	// At most indexWindow files are loaded ahead of the one being added, so
+	// a slow first file does not leave the whole listing decoded in memory.
+	window := make(chan struct{}, indexWindow)
+	next := make(chan int)
+	for range min(indexLoaders, len(names)) {
+		go func() {
+			for i := range next {
+				slots[i].f, slots[i].err = r.loadIndexFile(ctx, names[i])
+				close(slots[i].done)
+			}
+		}()
+	}
+	go func() {
+		defer close(next)
+		for i := range names {
+			select {
+			case window <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			select {
+			case next <- i:
+			case <-ctx.Done():
+				return
+			}
 		}
-		b, err := r.open(sealed)
-		if err != nil {
-			return fmt.Errorf("%s: %w", n, err)
+	}()
+	for i := range slots {
+		select {
+		case <-slots[i].done:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		f, err := decodeIndexFile(b)
-		if err != nil {
-			return fmt.Errorf("parse %s: %w", n, err)
+		<-window
+		if slots[i].err != nil {
+			return slots[i].err
 		}
-		for _, p := range f.Packs {
+		for _, p := range slots[i].f.Packs {
 			r.idx.addPack(p.ID, p.Blobs)
 		}
+		slots[i].f = indexFile{} // what is added is not kept twice
 	}
 	return nil
+}
+
+// indexLoaders is how many index files are loaded at the same time, and
+// indexWindow how far ahead of the one being added they may be.
+const (
+	indexLoaders = 16
+	indexWindow  = 4 * indexLoaders
+)
+
+func (r *Repository) loadIndexFile(ctx context.Context, n string) (indexFile, error) {
+	sealed, err := r.be.Load(ctx, n)
+	if err != nil {
+		return indexFile{}, fmt.Errorf("load %s: %w", n, err)
+	}
+	b, err := r.open(sealed)
+	if err != nil {
+		return indexFile{}, fmt.Errorf("%s: %w", n, err)
+	}
+	f, err := decodeIndexFile(b)
+	if err != nil {
+		return indexFile{}, fmt.Errorf("parse %s: %w", n, err)
+	}
+	return f, nil
 }
 
 // SaveBlob stores data unless an identical blob already exists. It returns

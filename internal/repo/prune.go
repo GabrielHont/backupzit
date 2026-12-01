@@ -2,8 +2,12 @@ package repo
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/max-zit/backupzit/internal/backend"
 )
 
 // PruneOptions control how aggressively space is reclaimed.
@@ -227,7 +231,7 @@ func (r *Repository) Prune(ctx context.Context, opts PruneOptions) (*PruneStats,
 			if !used[BlobHandle{Type: b.Type, ID: b.ID}] {
 				continue
 			}
-			stored, err := r.be.LoadRange(ctx, packName(p), int64(b.Offset), int(b.Length))
+			stored, err := loadRangeRetry(ctx, r.be, packName(p), int64(b.Offset), int(b.Length))
 			if err != nil {
 				return nil, fmt.Errorf("repack %s: %w", p.Short(), err)
 			}
@@ -304,4 +308,27 @@ func (r *Repository) addStoredBlob(ctx context.Context, t BlobType, id ID, store
 		return r.flushPackLocked(ctx, true)
 	}
 	return nil
+}
+
+// repackReadTries: a repack reads thousands of ranges over hours, and one
+// connection cut by the storage provider used to end it with "unexpected
+// EOF" after hours of work (Unirea fork, 1 December 2026).
+const repackReadTries = 5
+
+var repackRetryWait = 2 * time.Second
+
+func loadRangeRetry(ctx context.Context, be backend.Backend, name string, off int64, n int) ([]byte, error) {
+	wait := repackRetryWait
+	for try := 1; ; try++ {
+		b, err := be.LoadRange(ctx, name, off, n)
+		if err == nil || try == repackReadTries || errors.Is(err, backend.ErrNotFound) || ctx.Err() != nil {
+			return b, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		wait *= 2
+	}
 }
