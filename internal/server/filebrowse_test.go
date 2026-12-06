@@ -96,6 +96,49 @@ func TestFileBrowse(t *testing.T) {
 	} else if _, err := zip.NewReader(strings.NewReader(b), int64(len(b))); err != nil {
 		t.Fatal(err)
 	}
+	// Unirea fork: several paths of one folder come in one ZIP, each under its own name.
+	top := strings.Join(append(append([]string{}, comps...), "top.bin"), "/")
+	if code, b := apiJSONCall(t, e, apiRestore, "GET", apiBase+"/download?path="+url.QueryEscape(docs+"/deep")+"&path="+url.QueryEscape(docs+"/report.txt"), ""); code != 200 {
+		t.Fatalf("API ZIP of two paths: %d %s", code, b)
+	} else {
+		zr, err := zip.NewReader(strings.NewReader(b), int64(len(b)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, f := range zr.File {
+			names = append(names, f.Name)
+		}
+		if strings.Join(names, ",") != "deep/note.md,report.txt" {
+			t.Fatalf("ZIP of two paths: %v", names)
+		}
+	}
+	// The whole backup with something else, or a path twice: once each.
+	if code, b := apiJSONCall(t, e, apiRestore, "GET", apiBase+"/download?path=%2F&path="+url.QueryEscape(top), ""); code != 200 {
+		t.Fatalf("root and a file: %d %s", code, b)
+	} else {
+		zr, err := zip.NewReader(strings.NewReader(b), int64(len(b)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := map[string]int{}
+		for _, f := range zr.File {
+			seen[f.Name]++
+			if seen[f.Name] > 1 {
+				t.Fatalf("%s twice in the ZIP", f.Name)
+			}
+		}
+	}
+	if code, b := apiJSONCall(t, e, apiRestore, "GET", apiBase+"/download?path="+url.QueryEscape(top)+"&path="+url.QueryEscape(top), ""); code != 200 || b != strings.Repeat("\x07", 3000) {
+		t.Fatalf("one file twice: %d %d bytes", code, len(b))
+	}
+	// Paths of different folders could share a name in the ZIP: refused.
+	if code, _ := apiJSONCall(t, e, apiRestore, "GET", apiBase+"/download?path="+url.QueryEscape(docs+"/report.txt")+"&path="+url.QueryEscape(top), ""); code != 400 {
+		t.Fatalf("two folders: %d", code)
+	}
+	if code, _ := apiJSONCall(t, e, apiRestore, "GET", apiBase+"/download?path="+url.QueryEscape(top)+"&path=", ""); code != 400 {
+		t.Fatalf("empty second path: %d", code)
+	}
 	if code, b := apiJSONCall(t, e, apiRestore, "POST", apiBase+"/restore", fmt.Sprintf(`{"paths":["/%s/report.txt"],"target":{"directory":"C:\\Restore"}}`, docs)); code != 202 || !strings.Contains(b, `"kind":"restore"`) {
 		t.Fatalf("API restore: %d %s", code, b)
 	}

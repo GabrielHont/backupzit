@@ -134,6 +134,9 @@ type Entry struct {
 	IsDir   bool      `json:"is_dir"`
 	Size    int64     `json:"size"`
 	ModTime time.Time `json:"mtime"`
+	// MFT is the file's record in the master file table, from the listing; ReadEntry opens it
+	// directly instead of walking the path again (0: unknown).
+	MFT int64 `json:"-"`
 }
 
 // ErrNotNTFS is returned for partitions without an NTFS file system.
@@ -223,7 +226,11 @@ func (v *Volume) List(dir string) ([]Entry, error) {
 		if dir == `\` {
 			p = `\` + fi.Name
 		}
-		out = append(out, Entry{Name: fi.Name, Path: p, IsDir: fi.IsDir, Size: fi.Size, ModTime: fi.Mtime})
+		e := Entry{Name: fi.Name, Path: p, IsDir: fi.IsDir, Size: fi.Size, ModTime: fi.Mtime}
+		if id, _, _, _, err := ntfs.ParseMFTId(fi.MFTId); err == nil && id > 0 {
+			e.MFT = id
+		}
+		out = append(out, e)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].IsDir != out[j].IsDir {
@@ -436,20 +443,35 @@ func (v *Volume) ReadFile(p string) (io.Reader, int64, error) {
 	if err != nil {
 		return nil, 0, err
 	}
+	r, err := v.ReadEntry(e)
+	return r, e.Size, err
+}
+
+// ReadEntry returns a reader for the contents of a file already listed, without listing its folder
+// again (Unirea fork: a folder downloaded as ZIP reads each of its files).
+func (v *Volume) ReadEntry(e Entry) (io.Reader, error) {
 	if e.IsDir {
-		return nil, 0, fmt.Errorf("%s is a folder", p)
+		return nil, fmt.Errorf("%s is a folder", e.Path)
 	}
 	v.mu.Lock()
-	mft, err := v.open(e.Path)
+	var mft *ntfs.MFT_ENTRY
+	var err error
+	if e.MFT > 0 {
+		// Straight to the record: walking the path searches every folder index on the way, once
+		// per file of a downloaded folder.
+		mft, err = v.ctx.GetMFT(e.MFT)
+	} else {
+		mft, err = v.open(e.Path)
+	}
 	var data ntfs.RangeReaderAt
 	if err == nil {
 		data, err = ntfs.OpenStream(v.ctx, mft, ntfs.ATTR_TYPE_DATA, ntfs.WILDCARD_STREAM_ID, ntfs.WILDCARD_STREAM_NAME)
 	}
 	v.mu.Unlock()
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
-	return io.NewSectionReader(lockedReaderAt{v, data}, 0, e.Size), e.Size, nil
+	return io.NewSectionReader(lockedReaderAt{v, data}, 0, e.Size), nil
 }
 
 type lockedReaderAt struct {

@@ -100,6 +100,24 @@ func TestAPIImageFiles(t *testing.T) {
 		}
 	}
 
+	// Unirea fork: downloading from an image. Checks come before the image is opened; this test
+	// has no real image, so a valid request ends at opening it (409).
+	download := func(tok, q string) (int, string) {
+		return apiJSONCall(t, e, tok, "GET", fmt.Sprintf("/api/v1/runs/%d/image/download?%s", runID, q), "")
+	}
+	if code, _ := download(view, "part=3&path=/Users"); code != 403 {
+		t.Fatalf("viewer download: %d", code)
+	}
+	for _, q := range []string{"path=/Users", "part=1&path=/", "part=5&path=/", "part=3", "part=3&path=", "part=3&path=/Users/../..",
+		"part=3&path=/Users&errors_file=../x.txt", "part=3&path=/Users&errors_file=a/b.txt"} {
+		if code, body := download(op, q); code != 400 {
+			t.Fatalf("download %q: %d %s", q, code, body)
+		}
+	}
+	if code, body := download(op, "part=3&path=/Users&path=/Windows&errors_file=NECITITE.txt"); code != 409 {
+		t.Fatalf("download without a real image: %d %s", code, body)
+	}
+
 	restore := func(body string) (int, string) {
 		return apiJSONCall(t, e, op, "POST", fmt.Sprintf("/api/v1/runs/%d/image/restore", runID), body)
 	}

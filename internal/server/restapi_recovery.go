@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 )
@@ -78,18 +79,47 @@ func (s *Server) registerAPIRecovery(mux *http.ServeMux) {
 		if err != nil {
 			return nil, err
 		}
-		if r.URL.Query().Get("path") == "" {
-			return nil, apiErr(400, "path is required (use / for the whole backup)")
+		// Several path parameters download several entries in one ZIP (Unirea fork).
+		raw := r.URL.Query()["path"]
+		if len(raw) == 0 || len(raw) > 1000 {
+			return nil, apiErr(400, "path is required, at most 1000 times (use / for the whole backup)")
 		}
-		p, err := publicSnapshotPath(r.URL.Query().Get("path"))
-		if err != nil {
-			return nil, err
+		sel := make([]string, 0, len(raw))
+		for _, q := range raw {
+			if q == "" {
+				return nil, apiErr(400, "path is required (use / for the whole backup)")
+			}
+			p, err := publicSnapshotPath(q)
+			if err != nil {
+				return nil, err
+			}
+			sel = append(sel, p)
+		}
+		// The whole backup holds everything else; the same path twice is one.
+		seen := map[string]bool{}
+		uniq := sel[:0]
+		for _, p := range sel {
+			if p == "" {
+				uniq = []string{""}
+				break
+			}
+			if !seen[p] {
+				seen[p] = true
+				uniq = append(uniq, p)
+			}
+		}
+		sel = uniq
+		// Each path goes into the ZIP under its own name, so several come from one folder.
+		for _, p := range sel[1:] {
+			if path.Dir("/"+p) != path.Dir("/"+sel[0]) {
+				return nil, apiErr(400, "several paths must be in the same folder")
+			}
 		}
 		run, err := s.store.GetRun(r.Context(), id)
 		if err != nil {
 			return nil, err
 		}
-		started, err := s.downloadFiles(w, r, run, []string{p})
+		started, err := s.downloadFiles(w, r, run, sel)
 		if err != nil {
 			if started {
 				s.log.Error("api download", "run", id, "err", err)

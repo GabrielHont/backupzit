@@ -50,3 +50,16 @@ Changes made by Unirea Cloud, starting 7 November 2026:
   (bytes and files done, the total when known, the percentage, the speed over
   the last minutes and the seconds left), so the Unirea portal can show how
   far a copy is.
+- **Freeing the space no backup uses** (1 December 2026): the console's
+  `--free-unused-space <agent>` deletes, in that agent's repositories, the
+  packs no backup uses, and with `--repack` rewrites those used only in part;
+  `--dry-run` only counts. A read cut by the storage provider while
+  repacking is retried up to 5 times.
+- **Faster opening of large repositories** (1 December 2026): index files
+  load 16 at a time instead of one by one, in listed order, so the first
+  browse of a 600 GB image takes about a minute instead of several.
+- **Downloads from disk images** (6 December 2026):
+  `GET /api/v1/runs/{id}/image/download` streams one file of an image
+  partition as it is, or several files and folders as one ZIP; what cannot
+  be read is listed in the archive instead of stopping it.
+  `GET /api/v1/runs/{id}/download` takes several `path` parameters too.

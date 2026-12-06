@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -145,6 +146,52 @@ func (s *Server) registerAPIImage(mux *http.ServeMux) {
 			out = append(out, apiImageEntry{Name: e.Name, Path: strings.ReplaceAll(e.Path, `\`, "/"), Type: kind, Size: e.Size, ModTime: e.ModTime})
 		}
 		return out, nil
+	}))
+	mux.HandleFunc("GET /api/v1/runs/{id}/image/download", s.api(PermRestore, func(w http.ResponseWriter, r *http.Request) (any, error) {
+		run, err := s.imageRun(r)
+		if err != nil {
+			return nil, err
+		}
+		q := r.URL.Query()
+		ref, err := strconv.Atoi(q.Get("part"))
+		if err != nil {
+			return nil, apiErr(400, "part is required (a ref from /image)")
+		}
+		if err := browsablePart(run, ref); err != nil {
+			return nil, err
+		}
+		if len(q["path"]) == 0 || len(q["path"]) > 1000 {
+			return nil, apiErr(400, "choose between 1 and 1000 paths (use / for the whole partition)")
+		}
+		sel := make([]string, 0, len(q["path"]))
+		for _, p := range q["path"] {
+			if p == "" {
+				return nil, apiErr(400, "paths must not be empty (use / for the whole partition)")
+			}
+			clean, err := imagePath(p)
+			if err != nil {
+				return nil, err
+			}
+			sel = append(sel, clean)
+		}
+		errorsName, err := errorsFileName(q.Get("errors_file"))
+		if err != nil {
+			return nil, apiErr(400, "%s", err)
+		}
+		v, _, err := s.imageVolume(r.Context(), run, ref)
+		if err != nil {
+			return nil, apiErr(409, "%s", err)
+		}
+		s.audit(r, "restore.download", "%d paths from partition %d of image #%d", len(sel), ref, run.ID)
+		started, err := streamVolumeFiles(r.Context(), w, v, sel, fmt.Sprintf("image%d.zip", run.ID), errorsName)
+		if err != nil {
+			if started {
+				s.log.Error("api image download", "run", run.ID, "err", err)
+				panic(http.ErrAbortHandler)
+			}
+			return nil, err
+		}
+		return apiStreamed{}, nil
 	}))
 	mux.HandleFunc("POST /api/v1/runs/{id}/image/restore", s.api(PermRestore, func(w http.ResponseWriter, r *http.Request) (any, error) {
 		run, err := s.imageRun(r)
