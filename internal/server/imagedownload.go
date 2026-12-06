@@ -48,6 +48,23 @@ func (x *ctxReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
+// packedKinds are file types already compressed: deflating them again only
+// spends the console's processor, so they go into the archive as they are.
+var packedKinds = map[string]bool{
+	".zip": true, ".rar": true, ".7z": true, ".gz": true, ".bz2": true, ".xz": true, ".zst": true, ".cab": true,
+	".jpg": true, ".jpeg": true, ".png": true, ".gif": true, ".webp": true, ".heic": true,
+	".mp4": true, ".mov": true, ".mkv": true, ".avi": true, ".mp3": true, ".m4a": true,
+	".docx": true, ".xlsx": true, ".pptx": true, ".odt": true, ".ods": true, ".pdf": true,
+	".pst": false, // mail stores compress well
+}
+
+func zipMethod(name string) uint16 {
+	if i := strings.LastIndexByte(name, '.'); i >= 0 && packedKinds[strings.ToLower(name[i:])] {
+		return zip.Store
+	}
+	return zip.Deflate
+}
+
 // zipSafeName tells whether an NTFS name can be a component of a ZIP entry:
 // no separators or parent references (a damaged or hostile file system could
 // hold them), and no colon, which on NTFS names an alternate data stream
@@ -215,7 +232,7 @@ func streamVolumeFiles(ctx context.Context, w http.ResponseWriter, v volumeFiles
 			return nil
 		}
 		written[strings.ToLower(name)] = true
-		zf, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: e.ModTime})
+		zf, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zipMethod(e.Name), Modified: e.ModTime})
 		if err != nil {
 			return err
 		}

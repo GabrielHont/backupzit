@@ -129,7 +129,8 @@ func (s *Server) registerAPIImage(mux *http.ServeMux) {
 		if err != nil {
 			return nil, err
 		}
-		v, _, err := s.imageVolume(r.Context(), run, ref)
+		v, _, release, err := s.imageVolume(r.Context(), run, ref)
+		defer release()
 		if err != nil {
 			return nil, apiErr(409, "%s", err)
 		}
@@ -178,7 +179,8 @@ func (s *Server) registerAPIImage(mux *http.ServeMux) {
 		if err != nil {
 			return nil, apiErr(400, "%s", err)
 		}
-		v, _, err := s.imageVolume(r.Context(), run, ref)
+		v, _, release, err := s.imageVolume(r.Context(), run, ref)
+		defer release()
 		if err != nil {
 			return nil, apiErr(409, "%s", err)
 		}

@@ -63,3 +63,10 @@ Changes made by Unirea Cloud, starting 7 November 2026:
   partition as it is, or several files and folders as one ZIP; what cannot
   be read is listed in the archive instead of stopping it.
   `GET /api/v1/runs/{id}/download` takes several `path` parameters too.
+- **Faster image downloads** (6 December 2026): a volume the console opens
+  reads ahead: while a file is read forward, up to 16 of its next 1 MiB
+  blocks load from storage at once (64 for all volumes together), instead of
+  one request at a time. Files already compressed go into the ZIP without
+  deflating them again. A repository or volume in use is never closed under
+  its reader by the browse cache; one dropped meanwhile closes when its last
+  use ends.

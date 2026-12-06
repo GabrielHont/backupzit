@@ -32,11 +32,43 @@ type PartitionReader struct {
 	cache map[uint64]*list.Element
 	lru   *list.List
 	max   int
+
+	// Read-ahead (Unirea fork, December 2026): blocks are loaded from
+	// storage one request each, so a file read block after block waited for
+	// every request in turn (about 1 MB/s from S3). While reads go forward,
+	// the next ahead blocks load at the same time.
+	ahead   int
+	loading map[uint64]*pendingBlock
+	ahead0  int            // read-ahead loads running now
+	last    uint64         // the block read last, to tell a forward read from a jump
+	read    bool           // a block was read before (last is meaningful)
+	closed  bool           // no more read-ahead
+	running sync.WaitGroup // loads still running, waited for by Close
 }
+
+// aheadSlots bounds the read-ahead loads of all readers together, so many
+// open volumes cannot pile up requests and memory.
+var aheadSlots = make(chan struct{}, 64)
 
 type cachedBlock struct {
 	idx  uint64
 	data []byte
+}
+
+// pendingBlock is a block being loaded; done closes when data or err is set.
+type pendingBlock struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
+// SetReadAhead makes forward reads load up to n of the next blocks in
+// parallel (0: none, the default). The cache keeps at least room for them.
+func (pr *PartitionReader) SetReadAhead(n int) {
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	pr.ahead = max(n, 0)
+	pr.max = max(pr.max, 4*pr.ahead)
 }
 
 // NewPartitionReader opens the block map of an included partition.
@@ -49,40 +81,118 @@ func NewPartitionReader(ctx context.Context, r *repo.Repository, p *repo.Partiti
 		return nil, err
 	}
 	return &PartitionReader{ctx: ctx, r: r, p: p, ids: ids, size: int64(p.Length), // #nosec G115 -- disk offsets, sizes and partition numbers are within range
-		cache: map[uint64]*list.Element{}, lru: list.New(), max: 64}, nil
+		cache: map[uint64]*list.Element{}, lru: list.New(), max: 64, loading: map[uint64]*pendingBlock{}}, nil
 }
 
 // Size is the partition length in bytes.
 func (pr *PartitionReader) Size() int64 { return pr.size }
 
+// Close stops the read-ahead and waits for the loads still running, so the
+// repository can be closed after it.
+func (pr *PartitionReader) Close() {
+	pr.mu.Lock()
+	pr.closed = true
+	pr.mu.Unlock()
+	pr.running.Wait()
+}
+
 func (pr *PartitionReader) block(idx uint64) ([]byte, error) {
 	pr.mu.Lock()
+	forward := pr.read && idx == pr.last+1
+	pr.last, pr.read = idx, true
 	if e, ok := pr.cache[idx]; ok {
 		pr.lru.MoveToFront(e)
 		data := e.Value.(*cachedBlock).data
+		if forward {
+			pr.readAhead(idx)
+		}
 		pr.mu.Unlock()
 		return data, nil
 	}
+	p := pr.fetch(idx, false)
+	if forward {
+		pr.readAhead(idx)
+	}
 	pr.mu.Unlock()
+	<-p.done
+	if p.err != nil {
+		return nil, fmt.Errorf("block %d: %w", idx, p.err)
+	}
+	return p.data, nil
+}
 
-	id := pr.ids[idx]
-	var data []byte
-	if !id.IsNull() {
-		var err error
-		data, err = pr.r.LoadBlob(pr.ctx, repo.DataBlob, id)
-		if err != nil {
-			return nil, fmt.Errorf("block %d: %w", idx, err)
+// fetch starts loading block idx, or joins the load already running. A
+// read-ahead load (ahead) starts only while this reader has fewer than
+// pr.ahead of them running and a shared slot is free; otherwise it returns
+// nil. The caller holds pr.mu.
+func (pr *PartitionReader) fetch(idx uint64, ahead bool) *pendingBlock {
+	if p, ok := pr.loading[idx]; ok {
+		return p
+	}
+	if ahead {
+		if pr.closed || pr.ahead0 >= pr.ahead {
+			return nil
+		}
+		select {
+		case aheadSlots <- struct{}{}:
+		default:
+			return nil
+		}
+		pr.ahead0++
+	}
+	p := &pendingBlock{done: make(chan struct{})}
+	pr.loading[idx] = p
+	pr.running.Add(1)
+	go func() {
+		defer pr.running.Done()
+		id := pr.ids[idx]
+		if !id.IsNull() {
+			p.data, p.err = pr.r.LoadBlob(pr.ctx, repo.DataBlob, id)
+		}
+		pr.mu.Lock()
+		if ahead {
+			pr.ahead0--
+			<-aheadSlots
+		}
+		delete(pr.loading, idx)
+		if p.err == nil {
+			if _, ok := pr.cache[idx]; !ok {
+				pr.cache[idx] = pr.lru.PushFront(&cachedBlock{idx: idx, data: p.data})
+			}
+			for pr.lru.Len() > pr.max {
+				old := pr.lru.Back()
+				pr.lru.Remove(old)
+				delete(pr.cache, old.Value.(*cachedBlock).idx)
+			}
+		}
+		pr.mu.Unlock()
+		close(p.done)
+	}()
+	return p
+}
+
+// readAhead starts loading the blocks after idx that are neither cached nor
+// loading, up to pr.ahead of them. A failed one is simply read again when
+// it is needed. The caller holds pr.mu.
+func (pr *PartitionReader) readAhead(idx uint64) {
+	for k := uint64(1); k <= uint64(pr.ahead); k++ { // #nosec G115 -- small, non-negative
+		j := idx + k
+		if j >= uint64(len(pr.ids)) {
+			return
+		}
+		if _, ok := pr.cache[j]; ok {
+			continue
+		}
+		if pr.ids[j].IsNull() {
+			continue
+		}
+		if _, ok := pr.loading[j]; ok {
+			continue
+		}
+		if pr.fetch(j, true) == nil {
+			return // no room for more now
 		}
 	}
-	pr.mu.Lock()
-	defer pr.mu.Unlock()
-	pr.cache[idx] = pr.lru.PushFront(&cachedBlock{idx: idx, data: data})
-	for pr.lru.Len() > pr.max {
-		old := pr.lru.Back()
-		pr.lru.Remove(old)
-		delete(pr.cache, old.Value.(*cachedBlock).idx)
-	}
-	return data, nil
 }
 
 // ReadAt implements io.ReaderAt.
@@ -124,7 +234,24 @@ func (pr *PartitionReader) ReadAt(b []byte, off int64) (int, error) {
 // Volume is a read-only NTFS file system inside a partition image.
 type Volume struct {
 	ctx *ntfs.NTFSContext
-	mu  sync.Mutex // go-ntfs contexts are not safe for concurrent use
+	mu  sync.Mutex       // go-ntfs contexts are not safe for concurrent use
+	pr  *PartitionReader // the image under it, when opened from a repository
+}
+
+// SetReadAhead makes forward reads of the volume load up to n blocks ahead
+// from the repository (see PartitionReader.SetReadAhead). Whoever turns it
+// on calls Close before closing the repository.
+func (v *Volume) SetReadAhead(n int) {
+	if v.pr != nil {
+		v.pr.SetReadAhead(n)
+	}
+}
+
+// Close stops the volume's read-ahead and waits for its loads.
+func (v *Volume) Close() {
+	if v.pr != nil {
+		v.pr.Close()
+	}
 }
 
 // Entry is a directory entry inside an image.
@@ -151,7 +278,12 @@ func OpenVolume(ctx context.Context, r *repo.Repository, p *repo.PartitionImage)
 	if err != nil {
 		return nil, err
 	}
-	return OpenNTFS(pr)
+	v, err := OpenNTFS(pr)
+	if err != nil {
+		return nil, err
+	}
+	v.pr = pr
+	return v, nil
 }
 
 // OpenNTFS opens an NTFS file system on any reader (e.g. a partition inside

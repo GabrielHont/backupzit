@@ -404,6 +404,17 @@ func TestCommonFolder(t *testing.T) {
 	}
 }
 
+func TestZipMethod(t *testing.T) {
+	for name, want := range map[string]uint16{
+		"saga.ZIP": zip.Store, "poza.jpg": zip.Store, "bilant.xlsx": zip.Store, "factura.pdf": zip.Store,
+		"date.dbf": zip.Deflate, "notă.txt": zip.Deflate, "fara-extensie": zip.Deflate, "outlook.pst": zip.Deflate,
+	} {
+		if got := zipMethod(name); got != want {
+			t.Errorf("zipMethod(%q) = %d, want %d", name, got, want)
+		}
+	}
+}
+
 func TestErrorsFileName(t *testing.T) {
 	for _, bad := range []string{"..", "a/b.txt", `a\b.txt`, "x:y", "a*.txt", strings.Repeat("a", 101)} {
 		if _, err := errorsFileName(bad); err == nil {

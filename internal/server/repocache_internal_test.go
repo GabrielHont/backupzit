@@ -1,0 +1,110 @@
+package server
+
+import (
+	"context"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/max-zit/backupzit/internal/backend"
+	"github.com/max-zit/backupzit/internal/imaging"
+	"github.com/max-zit/backupzit/internal/repo"
+)
+
+type closeCounter struct {
+	backend.Backend
+	closed atomic.Int32
+}
+
+func (c *closeCounter) Close() error {
+	c.closed.Add(1)
+	return c.Backend.Close()
+}
+
+func cachedTestRepo(t *testing.T) (*repo.Repository, *closeCounter) {
+	t.Helper()
+	be, err := backend.OpenLocal(filepath.Join(t.TempDir(), "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc := &closeCounter{Backend: be}
+	r, err := repo.Init(context.Background(), cc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r, cc
+}
+
+// Unirea fork: a copy in use (a download can last hours) is never closed under its reader: not by
+// expiry, not when its agent is removed; it closes when the last use ends.
+func TestRepoCacheLeases(t *testing.T) {
+	c := newRepoCache()
+	r, cc := cachedTestRepo(t)
+	old := time.Now().Add(-2 * cacheTTL)
+	cr := &cachedRepo{r: r, used: old, active: 1, vols: 1}
+	cv := &cachedVolume{v: &imaging.Volume{}, repo: cr, used: old, active: 1}
+	c.repos["s3://x"] = cr
+	c.vols["snap/3"] = cv
+
+	c.mu.Lock()
+	runAll(c.expire())
+	c.mu.Unlock()
+	if len(c.repos) != 1 || len(c.vols) != 1 || cc.closed.Load() != 0 {
+		t.Fatalf("expired while in use: %d repos, %d volumes, %d closes", len(c.repos), len(c.vols), cc.closed.Load())
+	}
+	// Dropped while in use: gone from the cache at once, closed only when the use ends.
+	c.drop("s3://x")
+	if len(c.repos) != 0 || len(c.vols) != 0 || cc.closed.Load() != 0 {
+		t.Fatalf("drop in use: %d repos, %d volumes, %d closes", len(c.repos), len(c.vols), cc.closed.Load())
+	}
+	c.release(cv, cr)
+	if cc.closed.Load() != 1 {
+		t.Fatalf("not closed after the last use: %d", cc.closed.Load())
+	}
+
+	// Not in use and old: expiry closes the volume and then its repository.
+	r2, cc2 := cachedTestRepo(t)
+	cr2 := &cachedRepo{r: r2, used: old, vols: 1}
+	c.repos["s3://y"] = cr2
+	c.vols["snap/4"] = &cachedVolume{v: &imaging.Volume{}, repo: cr2, used: old}
+	// The first pass closes the volume; the repository, still counting it then, goes on the next.
+	for range 2 {
+		c.mu.Lock()
+		closers := c.expire()
+		c.mu.Unlock()
+		runAll(closers)
+	}
+	if len(c.repos) != 0 || len(c.vols) != 0 || cc2.closed.Load() != 1 {
+		t.Fatalf("idle expiry: %d repos, %d volumes, %d closes", len(c.repos), len(c.vols), cc2.closed.Load())
+	}
+	// A repository whose volume is still cached (and fresh) stays open.
+	r3, cc3 := cachedTestRepo(t)
+	cr3 := &cachedRepo{r: r3, used: old, vols: 1}
+	c.repos["s3://z"] = cr3
+	c.vols["snap/5"] = &cachedVolume{v: &imaging.Volume{}, repo: cr3, used: time.Now()}
+	c.mu.Lock()
+	runAll(c.expire())
+	c.mu.Unlock()
+	if len(c.repos) != 1 || cc3.closed.Load() != 0 {
+		t.Fatalf("repository of a cached volume closed: %d", cc3.closed.Load())
+	}
+	_ = r3.Close()
+
+	// Two volumes of a dropped repository in use: it closes only after both are closed, whatever
+	// the order their requests end in.
+	r4, cc4 := cachedTestRepo(t)
+	cr4 := &cachedRepo{r: r4, used: time.Now(), active: 2, vols: 2}
+	a := &cachedVolume{v: &imaging.Volume{}, repo: cr4, used: time.Now(), active: 1}
+	b := &cachedVolume{v: &imaging.Volume{}, repo: cr4, used: time.Now(), active: 1}
+	c.repos["s3://w"], c.vols["snap/6"], c.vols["snap/7"] = cr4, a, b
+	c.drop("s3://w")
+	c.release(b, cr4)
+	if cc4.closed.Load() != 0 || cr4.vols != 1 {
+		t.Fatalf("closed with a volume still in use: %d closes, %d volumes", cc4.closed.Load(), cr4.vols)
+	}
+	c.release(a, cr4)
+	if cc4.closed.Load() != 1 || cr4.vols != 0 {
+		t.Fatalf("after both: %d closes, %d volumes", cc4.closed.Load(), cr4.vols)
+	}
+}

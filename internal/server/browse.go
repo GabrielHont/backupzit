@@ -29,12 +29,21 @@ type repoCache struct {
 type cachedRepo struct {
 	r    *repo.Repository
 	used time.Time
+	// Unirea fork: a download can read a copy for hours. A repository closes
+	// only when no request uses it (active) and every volume opened on it is
+	// closed (vols); one dropped meanwhile (retired) closes at that moment.
+	active  int
+	vols    int
+	retired bool
 }
 
 type cachedVolume struct {
-	v    *imaging.Volume
-	p    *repo.PartitionImage
-	used time.Time
+	v       *imaging.Volume
+	p       *repo.PartitionImage
+	repo    *cachedRepo // the repository it reads, held until the volume is closed
+	used    time.Time
+	active  int
+	retired bool // out of the cache: closed when the last request ends
 }
 
 const cacheTTL = 10 * time.Minute
@@ -43,40 +52,126 @@ func newRepoCache() *repoCache {
 	return &repoCache{repos: map[string]*cachedRepo{}, vols: map[string]*cachedVolume{}}
 }
 
-// drop forgets a repository (before it is changed outside the cache).
-func (c *repoCache) drop(url string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cr, ok := c.repos[url]; ok {
-		_ = cr.r.Close()
-		delete(c.repos, url)
+// runAll runs closers outside the cache lock.
+func runAll(closers []func()) {
+	for _, f := range closers {
+		f()
 	}
 }
 
-func (c *repoCache) expire() {
+// done tells whether a retired repository can close now. The caller holds c.mu.
+func (cr *cachedRepo) done() bool { return cr.retired && cr.active == 0 && cr.vols == 0 }
+
+func (cr *cachedRepo) close() { _ = cr.r.Close() }
+
+// closeVolume stops a volume's loads, then lets its repository go. It runs
+// outside c.mu.
+func (c *repoCache) closeVolume(cv *cachedVolume) {
+	cv.v.Close()
+	c.mu.Lock()
+	cv.repo.vols--
+	last := cv.repo.done()
+	c.mu.Unlock()
+	if last {
+		cv.repo.close()
+	}
+}
+
+// drop forgets a repository (before it is changed outside the cache).
+func (c *repoCache) drop(url string) {
+	c.mu.Lock()
+	cr, ok := c.repos[url]
+	if !ok {
+		c.mu.Unlock()
+		return
+	}
+	delete(c.repos, url)
+	cr.retired = true
+	var closers []func()
 	for k, v := range c.vols {
-		if time.Since(v.used) > cacheTTL {
+		if v.repo != cr {
+			continue
+		}
+		delete(c.vols, k)
+		v.retired = true
+		if v.active == 0 {
+			closers = append(closers, func() { c.closeVolume(v) })
+		}
+	}
+	if cr.done() {
+		closers = append(closers, cr.close)
+	}
+	c.mu.Unlock()
+	runAll(closers)
+}
+
+// expire takes out what has not been used for cacheTTL and nobody uses
+// now; the caller runs the returned closers after unlocking.
+func (c *repoCache) expire() []func() {
+	var closers []func()
+	for k, v := range c.vols {
+		if v.active == 0 && time.Since(v.used) > cacheTTL {
 			delete(c.vols, k)
+			v.retired = true
+			closers = append(closers, func() { c.closeVolume(v) })
 		}
 	}
 	for k, r := range c.repos {
-		if time.Since(r.used) > cacheTTL {
-			_ = r.r.Close()
+		// Volumes being closed above still count in r.vols: the repository waits for the next pass.
+		if r.active == 0 && r.vols == 0 && time.Since(r.used) > cacheTTL {
 			delete(c.repos, k)
+			r.retired = true
+			closers = append(closers, r.close)
 		}
 	}
+	return closers
+}
+
+// release ends one request's use of a volume (or none) and its repository.
+func (c *repoCache) release(cv *cachedVolume, cr *cachedRepo) {
+	c.mu.Lock()
+	var closers []func()
+	now := time.Now()
+	if cv != nil {
+		cv.active--
+		cv.used = now
+		if cv.retired && cv.active == 0 {
+			closers = append(closers, func() { c.closeVolume(cv) })
+		}
+	}
+	cr.active--
+	cr.used = now
+	if cr.done() {
+		closers = append(closers, cr.close)
+	}
+	c.mu.Unlock()
+	runAll(closers)
 }
 
 // ErrBrowseLocal means the repository lives on the agent's own disk.
 var ErrBrowseLocal = errors.New("this backup is stored on a local path of the agent; the console can only browse backups on network storage (SFTP, S3 or SMB)")
 
 func (c *repoCache) repo(ctx context.Context, t Target, url string) (*repo.Repository, error) {
+	cr, err := c.openRepo(ctx, t, url, false)
+	if err != nil {
+		return nil, err
+	}
+	return cr.r, nil
+}
+
+// openRepo returns the cached repository, opening it if needed; with lease,
+// it counts as in use until release.
+func (c *repoCache) openRepo(ctx context.Context, t Target, url string, lease bool) (*cachedRepo, error) {
 	c.mu.Lock()
+	closers := c.expire()
+	defer runAll(closers)
 	defer c.mu.Unlock()
-	c.expire()
 	if cr, ok := c.repos[url]; ok {
 		cr.used = time.Now()
-		return cr.r, nil
+		if lease {
+			cr.active++
+		}
+		return cr, nil
 	}
 	if t.Kind == "local" || t.Kind == "usb" {
 		return nil, ErrBrowseLocal
@@ -97,50 +192,90 @@ func (c *repoCache) repo(ctx context.Context, t Target, url string) (*repo.Repos
 		_ = be.Close()
 		return nil, fmt.Errorf("open repository: %w", err)
 	}
-	c.repos[url] = &cachedRepo{r: r, used: time.Now()}
-	return r, nil
+	cr := &cachedRepo{r: r, used: time.Now()}
+	if lease {
+		cr.active = 1
+	}
+	c.repos[url] = cr
+	return cr, nil
 }
 
-// volume opens partition part of the image produced by backup run run.
-func (s *Server) imageVolume(ctx context.Context, run Run, part int) (*imaging.Volume, *repo.PartitionImage, error) {
+// imageVolumeReadAhead is how many 1 MiB blocks a forward read of a volume
+// the console opens loads ahead from storage (Unirea fork): far from the
+// storage, one block at a time ran at about 1 MB/s.
+const imageVolumeReadAhead = 16
+
+// imageVolume opens partition part of the image produced by backup run run.
+// The volume stays in use until release is called; release is never nil.
+func (s *Server) imageVolume(ctx context.Context, run Run, part int) (*imaging.Volume, *repo.PartitionImage, func(), error) {
+	none := func() {}
 	if run.Kind != api.KindImageBackup || run.SnapshotID == "" {
-		return nil, nil, errors.New("run has no disk image")
+		return nil, nil, none, errors.New("run has no disk image")
 	}
 	if run.TargetID == nil {
-		return nil, nil, errors.New("storage target was deleted")
+		return nil, nil, none, errors.New("storage target was deleted")
 	}
-	key := fmt.Sprintf("%s/%d", run.SnapshotID, part)
-	s.cache.mu.Lock()
-	if cv, ok := s.cache.vols[key]; ok {
-		cv.used = time.Now()
-		s.cache.mu.Unlock()
-		return cv.v, cv.p, nil
+	c := s.cache
+	// The repository is part of the key: two repositories never share a cached volume.
+	key := fmt.Sprintf("%s|%s/%d", run.RepoURL, run.SnapshotID, part)
+	use := func(cv *cachedVolume, cr *cachedRepo) func() {
+		var once sync.Once
+		return func() { once.Do(func() { c.release(cv, cr) }) }
 	}
-	s.cache.mu.Unlock()
+	c.mu.Lock()
+	if cv, ok := c.vols[key]; ok {
+		now := time.Now()
+		cv.active++
+		cv.used = now
+		cv.repo.active++
+		cv.repo.used = now
+		c.mu.Unlock()
+		return cv.v, cv.p, use(cv, cv.repo), nil
+	}
+	c.mu.Unlock()
 
 	t, err := s.store.GetTarget(ctx, *run.TargetID)
 	if err != nil {
-		return nil, nil, errors.New("storage target was deleted")
+		return nil, nil, none, errors.New("storage target was deleted")
 	}
 	if t.SFTPKey != "" {
-		return nil, nil, errors.New("browsing storage that uses SSH key authentication is not supported yet")
+		return nil, nil, none, errors.New("browsing storage that uses SSH key authentication is not supported yet")
 	}
-	r, err := s.cache.repo(ctx, t, run.RepoURL)
+	cr, err := c.openRepo(ctx, t, run.RepoURL, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, none, err
 	}
-	sn, err := r.LoadSnapshot(ctx, run.SnapshotID)
+	sn, err := cr.r.LoadSnapshot(ctx, run.SnapshotID)
 	if err != nil {
-		return nil, nil, err
+		c.release(nil, cr)
+		return nil, nil, none, err
 	}
-	p, v, err := imaging.OpenSnapshotVolume(context.WithoutCancel(ctx), r, sn, part)
+	p, v, err := imaging.OpenSnapshotVolume(context.WithoutCancel(ctx), cr.r, sn, part)
 	if err != nil {
-		return nil, nil, err
+		c.release(nil, cr)
+		return nil, nil, none, err
 	}
-	s.cache.mu.Lock()
-	s.cache.vols[key] = &cachedVolume{v: v, p: p, used: time.Now()}
-	s.cache.mu.Unlock()
-	return v, p, nil
+	v.SetReadAhead(imageVolumeReadAhead)
+	c.mu.Lock()
+	if old, ok := c.vols[key]; ok && old.repo == cr {
+		// Opened by another request meanwhile, on the same repository: use that one.
+		old.active++
+		old.used = time.Now()
+		c.mu.Unlock()
+		v.Close()
+		return old.v, old.p, use(old, cr), nil
+	}
+	cv := &cachedVolume{v: v, p: p, repo: cr, used: time.Now(), active: 1}
+	cr.vols++
+	if cr.retired {
+		// The repository was dropped while the volume opened: this request
+		// keeps it to itself, and it closes when the request ends.
+		cv.retired = true
+	} else {
+		c.vols[key] = cv
+	}
+	c.mu.Unlock()
+	return v, p, use(cv, cr), nil
 }
 
 type crumb struct{ Name, Path string }
@@ -193,13 +328,14 @@ func (s *Server) handleBrowse(w http.ResponseWriter, r *http.Request, user strin
 	}
 	dir := imaging.CleanPath(r.URL.Query().Get("path"))
 	data := map[string]any{"Run": run, "Part": part, "PartLabel": label, "Path": dir, "Crumbs": crumbs(dir)}
-	v, p, err := s.imageVolume(r.Context(), run, part)
+	v, p, release, err := s.imageVolume(r.Context(), run, part)
 	if err == nil {
 		data["Partition"] = p
 		var entries []imaging.Entry
 		entries, err = v.List(dir)
 		data["Entries"] = entries
 	}
+	release()
 	agents, aerr := s.store.ListAgents(r.Context())
 	if aerr != nil {
 		s.serverError(w, aerr)
