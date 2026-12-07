@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -169,6 +170,36 @@ func (pr *PartitionReader) fetch(idx uint64, ahead bool) *pendingBlock {
 		close(p.done)
 	}()
 	return p
+}
+
+// aheadOn tells whether read-ahead is on; aheadWindow is its window in blocks.
+func (pr *PartitionReader) aheadOn() bool {
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	return pr.ahead > 0 && !pr.closed
+}
+
+func (pr *PartitionReader) aheadWindow() int {
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	return pr.ahead
+}
+
+// warm starts loading block idx ahead of need, unless it is cached, loading
+// or unused. It reports false when there is no room for another load now.
+func (pr *PartitionReader) warm(idx uint64) bool {
+	pr.mu.Lock()
+	defer pr.mu.Unlock()
+	if idx >= uint64(len(pr.ids)) || pr.ids[idx].IsNull() {
+		return true
+	}
+	if _, ok := pr.cache[idx]; ok {
+		return true
+	}
+	if _, ok := pr.loading[idx]; ok {
+		return true
+	}
+	return pr.fetch(idx, true) != nil
 }
 
 // readAhead starts loading the blocks after idx that are neither cached nor
@@ -596,14 +627,131 @@ func (v *Volume) ReadEntry(e Entry) (io.Reader, error) {
 		mft, err = v.open(e.Path)
 	}
 	var data ntfs.RangeReaderAt
+	var runs []diskRun
 	if err == nil {
 		data, err = ntfs.OpenStream(v.ctx, mft, ntfs.ATTR_TYPE_DATA, ntfs.WILDCARD_STREAM_ID, ntfs.WILDCARD_STREAM_NAME)
+	}
+	if err == nil && v.pr != nil && v.pr.aheadOn() {
+		runs = fileRuns(v.ctx, mft)
 	}
 	v.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	return io.NewSectionReader(lockedReaderAt{v, data}, 0, e.Size), nil
+	sr := io.NewSectionReader(lockedReaderAt{v, data}, 0, e.Size)
+	if len(runs) == 0 {
+		return sr, nil
+	}
+	return &aheadFile{sr: sr, pr: v.pr, runs: runs, size: e.Size}, nil
+}
+
+// diskRun is a piece of a file on the partition: file bytes [file,
+// file+length) are at partition byte disk (-1: a hole, read as zeros).
+type diskRun struct{ file, disk, length int64 }
+
+// fileRuns lists where the data of a file lies on the partition, in file
+// order, or nil when it is not plain clusters (small files kept inside their
+// MFT record, compressed files). The caller holds the volume lock.
+func fileRuns(ctx *ntfs.NTFSContext, mft *ntfs.MFT_ENTRY) []diskRun {
+	vcns := ntfs.GetAllVCNs(ctx, mft, ntfs.ATTR_TYPE_DATA, ntfs.WILDCARD_STREAM_ID, ntfs.WILDCARD_STREAM_NAME)
+	if len(vcns) == 0 || vcns[0].IsResident() || ntfs.IsCompressed(vcns[0].Flags()) || ctx.ClusterSize <= 0 {
+		return nil
+	}
+	sort.Slice(vcns, func(i, j int) bool { return vcns[i].Runlist_vcn_start() < vcns[j].Runlist_vcn_start() })
+	sparse := ntfs.IsSparse(vcns[0].Flags())
+	var out []diskRun
+	var file int64
+	for _, vcn := range vcns {
+		for _, r := range vcn.RunList() {
+			if r.Length <= 0 {
+				continue
+			}
+			d := diskRun{file: file, disk: r.Offset * ctx.ClusterSize, length: r.Length * ctx.ClusterSize}
+			if sparse && r.RelativeUrnOffset == 0 {
+				d.disk = -1
+			}
+			out = append(out, d)
+			file += d.length
+		}
+	}
+	// Past the initialized size the file reads as zeros (OpenStream gives them): nothing to load.
+	if init := int64(vcns[0].Initialized_size()); init >= 0 { // #nosec G115 -- sizes of a volume
+		var cut []diskRun
+		for _, d := range out {
+			switch {
+			case d.disk < 0 || d.file+d.length <= init:
+				cut = append(cut, d)
+			case d.file >= init:
+				cut = append(cut, diskRun{file: d.file, disk: -1, length: d.length})
+			default:
+				head := init - d.file
+				cut = append(cut, diskRun{file: d.file, disk: d.disk, length: head},
+					diskRun{file: init, disk: -1, length: d.length - head})
+			}
+		}
+		out = cut
+	}
+	return out
+}
+
+// aheadFile reads a file forward and, before each read, has its next blocks
+// loading: by the file's own pieces, so a file scattered over the disk (a
+// large archive on a full disk) is read ahead as well as one in a single
+// piece (Unirea fork, December 2026).
+type aheadFile struct {
+	sr   *io.SectionReader
+	pr   *PartitionReader
+	runs []diskRun
+	size int64
+	pos  int64
+}
+
+func (f *aheadFile) Read(b []byte) (int, error) {
+	f.warm()
+	n, err := f.sr.ReadAt(b, f.pos)
+	f.pos += int64(n)
+	if err == io.EOF && n > 0 {
+		err = nil // the next read says EOF
+	}
+	return n, err
+}
+
+// warm has the next blocks of the file, from pos on, cached or loading. It
+// stops early when there is no room for more loads; the next read tries again.
+func (f *aheadFile) warm() { f.next(f.pr.warm) }
+
+// next visits, in file order, the different blocks holding the file from pos
+// on, at most the reader's window of them (counted whether already cached or
+// not, so a file in many small pieces never loads more than will be read
+// soon), until visit says stop.
+func (f *aheadFile) next(visit func(block uint64) bool) {
+	bs := int64(f.pr.p.BlockSize)
+	window := f.pr.aheadWindow()
+	seen := make([]int64, 0, window) // the different blocks so far (few: a list is enough)
+	steps := 0                       // pieces looked at, bounded for files in very many tiny pieces
+	i := sort.Search(len(f.runs), func(i int) bool { return f.runs[i].file+f.runs[i].length > f.pos })
+	for ; i < len(f.runs) && f.runs[i].file < f.size; i++ {
+		r := f.runs[i]
+		if r.disk < 0 {
+			continue
+		}
+		lo, hi := max(f.pos, r.file), min(f.size, r.file+r.length)
+		for b := (r.disk + lo - r.file) / bs; b <= (r.disk+hi-r.file-1)/bs; b++ {
+			if steps++; steps > 64*max(window, 1) {
+				return
+			}
+			if slices.Contains(seen, b) {
+				continue
+			}
+			if len(seen) == window {
+				return
+			}
+			seen = append(seen, b)
+			if !visit(uint64(b)) { // #nosec G115 -- partition offsets are non-negative
+				return
+			}
+		}
+	}
 }
 
 type lockedReaderAt struct {

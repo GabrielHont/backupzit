@@ -70,3 +70,8 @@ Changes made by Unirea Cloud, starting 7 November 2026:
   deflating them again. A repository or volume in use is never closed under
   its reader by the browse cache; one dropped meanwhile closes when its last
   use ends.
+- **Read-ahead by a file's own pieces** (7 December 2026): a file read
+  from an image volume with read-ahead on loads the blocks of its next
+  pieces, by its NTFS runs, so a file scattered over the disk is read ahead
+  too; the window counts different blocks, and bytes past the initialized
+  size are not loaded.
