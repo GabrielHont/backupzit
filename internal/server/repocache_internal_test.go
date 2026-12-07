@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -107,4 +108,54 @@ func TestRepoCacheLeases(t *testing.T) {
 	if cc4.closed.Load() != 1 || cr4.vols != 0 {
 		t.Fatalf("after both: %d closes, %d volumes", cc4.closed.Load(), cr4.vols)
 	}
+}
+
+// Unirea fork: at most maxIdleVolumes volumes stay open while nobody uses them; the least recently
+// used go first, volumes in use never, and the repository stays open while it still has volumes.
+func TestRepoCacheTrimIdle(t *testing.T) {
+	c := newRepoCache()
+	r, cc := cachedTestRepo(t)
+	now := time.Now()
+	cr := &cachedRepo{r: r, used: now}
+	c.repos["s3://x"] = cr
+	add := func(key string, ago time.Duration, active int) *cachedVolume {
+		v := &cachedVolume{v: &imaging.Volume{}, repo: cr, used: now.Add(-ago), active: active}
+		cr.vols++
+		cr.active += active
+		c.vols[key] = v
+		return v
+	}
+	inUse := add("snap/old-in-use", 9*time.Minute, 1)
+	for i := range maxIdleVolumes + 2 {
+		add(fmt.Sprintf("snap/%d", i), time.Duration(i)*time.Minute, 0)
+	}
+	c.mu.Lock()
+	closers := c.expire()
+	c.mu.Unlock()
+	runAll(closers)
+	if len(c.vols) != maxIdleVolumes+1 {
+		t.Fatalf("%d volumes left, want %d idle and the one in use", len(c.vols), maxIdleVolumes)
+	}
+	if _, ok := c.vols["snap/old-in-use"]; !ok {
+		t.Fatal("the volume in use was closed")
+	}
+	for i := range maxIdleVolumes + 2 {
+		_, ok := c.vols[fmt.Sprintf("snap/%d", i)]
+		if want := i < maxIdleVolumes; ok != want {
+			t.Fatalf("snap/%d cached=%v, want %v (newest kept)", i, ok, want)
+		}
+	}
+	if cr.vols != maxIdleVolumes+1 || cc.closed.Load() != 0 {
+		t.Fatalf("repository: %d volumes counted, %d closes", cr.vols, cc.closed.Load())
+	}
+
+	// When the request ends, its volume (now the newest idle one) stays and the oldest idle goes.
+	c.release(inUse, cr)
+	if _, ok := c.vols["snap/old-in-use"]; !ok || len(c.vols) != maxIdleVolumes {
+		t.Fatalf("after release: %d volumes, released one kept=%v", len(c.vols), ok)
+	}
+	if _, ok := c.vols[fmt.Sprintf("snap/%d", maxIdleVolumes-1)]; ok {
+		t.Fatal("the oldest idle volume was kept")
+	}
+	_ = r.Close()
 }

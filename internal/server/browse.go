@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,13 @@ type cachedVolume struct {
 }
 
 const cacheTTL = 10 * time.Minute
+
+// maxIdleVolumes bounds the image volumes kept open while no request uses
+// them (Unirea fork, December 2026). Each holds its block map (about 48 MB for
+// a 1.5 TB disk) and up to 80 MB of cached blocks, and clicking through the
+// copies of a timeline opened a new one each time, all kept for cacheTTL: a
+// console with large disks ran out of memory. Volumes in use do not count.
+const maxIdleVolumes = 3
 
 func newRepoCache() *repoCache {
 	return &repoCache{repos: map[string]*cachedRepo{}, vols: map[string]*cachedVolume{}}
@@ -116,6 +124,7 @@ func (c *repoCache) expire() []func() {
 			closers = append(closers, func() { c.closeVolume(v) })
 		}
 	}
+	closers = append(closers, c.trimIdle()...)
 	for k, r := range c.repos {
 		// Volumes being closed above still count in r.vols: the repository waits for the next pass.
 		if r.active == 0 && r.vols == 0 && time.Since(r.used) > cacheTTL {
@@ -123,6 +132,33 @@ func (c *repoCache) expire() []func() {
 			r.retired = true
 			closers = append(closers, r.close)
 		}
+	}
+	return closers
+}
+
+// trimIdle closes the least recently used idle volumes beyond
+// maxIdleVolumes. The caller holds c.mu and runs the closers after unlocking.
+func (c *repoCache) trimIdle() []func() {
+	type idle struct {
+		key string
+		v   *cachedVolume
+	}
+	var list []idle
+	for k, v := range c.vols {
+		if v.active == 0 {
+			list = append(list, idle{k, v})
+		}
+	}
+	if len(list) <= maxIdleVolumes {
+		return nil
+	}
+	slices.SortFunc(list, func(a, b idle) int { return a.v.used.Compare(b.v.used) })
+	var closers []func()
+	for _, x := range list[:len(list)-maxIdleVolumes] {
+		delete(c.vols, x.key)
+		x.v.retired = true
+		v := x.v
+		closers = append(closers, func() { c.closeVolume(v) })
 	}
 	return closers
 }
@@ -144,6 +180,7 @@ func (c *repoCache) release(cv *cachedVolume, cr *cachedRepo) {
 	if cr.done() {
 		closers = append(closers, cr.close)
 	}
+	closers = append(closers, c.trimIdle()...)
 	c.mu.Unlock()
 	runAll(closers)
 }

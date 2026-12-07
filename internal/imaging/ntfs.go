@@ -320,7 +320,10 @@ func OpenVolume(ctx context.Context, r *repo.Repository, p *repo.PartitionImage)
 // OpenNTFS opens an NTFS file system on any reader (e.g. a partition inside
 // a virtual machine disk).
 func OpenNTFS(pr io.ReaderAt) (*Volume, error) {
-	paged, err := ntfs.NewPagedReader(pr, 1024*1024, 128)
+	// 16 pages of 1 MiB (Unirea fork, December 2026; it was 128): the
+	// partition reader below already keeps the blocks it loaded, so a large
+	// page cache here mostly held the same data twice, per open volume.
+	paged, err := ntfs.NewPagedReader(pr, 1024*1024, 16)
 	if err != nil {
 		return nil, err
 	}
