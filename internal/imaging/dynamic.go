@@ -353,12 +353,16 @@ func hostedVolumes(n int, p Partition, vols []dynVolume) []HostedVolume {
 			continue
 		}
 		sort.Ints(disks)
+		// A volume on one disk is simple, even in several pieces. "mirror" only
+		// for the mirrors imaged once; any other volume on several disks
+		// (spanned, striped, RAID-5, a mirror whose plexes have several pieces)
+		// is "multi-disk".
 		layout := "multi-disk"
-		if v.supported() {
+		switch {
+		case len(disks) == 1:
 			layout = "simple"
-			if v.mirror() {
-				layout = "mirror"
-			}
+		case v.supported() && v.mirror():
+			layout = "mirror"
 		}
 		out = append(out, HostedVolume{MountPoints: v.Mounts, FileSystem: v.FS, Label: v.Label, Size: v.Length,
 			Layout: layout, Disks: disks})

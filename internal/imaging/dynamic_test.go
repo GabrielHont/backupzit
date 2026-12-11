@@ -322,6 +322,11 @@ func TestDynamicVolumesInTheDiskList(t *testing.T) {
 	if v := got[1]; v.Layout != "multi-disk" || !equalInts(v.Disks, []int{1, 3}) {
 		t.Fatalf("striped volume shown as %+v", v)
 	}
+	extended := dynVolume{FS: "NTFS", Length: 6 << 20, Extents: []diskExtent{
+		{Disk: 1, Offset: dataOff, Length: 2 << 20}, {Disk: 1, Offset: dataOff + 10<<20, Length: 4 << 20}}}
+	if v := hostedVolumes(1, d1.Partitions[2], []dynVolume{extended}); len(v) != 1 || v[0].Layout != "simple" {
+		t.Fatalf("a volume in two pieces on one disk shown as %+v", v)
+	}
 	if hostedVolumes(1, d1.Partitions[0], []dynVolume{mirror}) != nil {
 		t.Fatal("only LDM data partitions hold volumes")
 	}
