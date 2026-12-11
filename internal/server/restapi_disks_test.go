@@ -96,3 +96,63 @@ func TestAPIAgentDisks(t *testing.T) {
 	}
 
 }
+
+// Unirea fork: the volumes of a software mirror (two dynamic disks) are listed
+// on each disk, so the portal shows the mirror once instead of two empty disks.
+func TestAPIAgentMirrorVolumes(t *testing.T) {
+	e := setup(t)
+	c := newClient(t, e)
+	c.login("admin", "admin-pass-123")
+	view := apiToken(t, c, "viewer")
+	token, _, _ := e.store.CreateEnrollmentToken(e.ctx, time.Hour)
+	resp, err := e.store.EnrollAgent(e.ctx, api.EnrollRequest{Token: token, Hostname: "pc", OS: "windows", Version: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := e.store.AuthenticateAgent(e.ctx, resp.AgentUUID, resp.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ldm := func(n int) string {
+		return fmt.Sprintf(`{"number":%d,"model":"HGST","size":4000787030016,"sector_size":512,"style":"gpt","partitions":[
+	  {"number":1,"offset":17408,"length":1048576,"gpt_type":"5808C8AA-7E8F-42E0-85D2-E1E90434CFB3"},
+	  {"number":3,"offset":134235136,"length":4000652777984,"gpt_type":"AF9B60A0-1431-4F62-BC68-3311714A69AD",
+	   "volumes":[{"mount_points":["D:\\"],"file_system":"NTFS","label":"Date","size":4000000000000,"layout":"mirror","disks":[1,2]}]}]}`, n)
+	}
+	disks := "[" + ldm(1) + "," + ldm(2) + "]"
+	if err := e.store.TouchAgent(e.ctx, a.ID, api.PollRequest{Hostname: "pc", OS: "windows", Version: "test", Disks: json.RawMessage(disks)}, ""); err != nil {
+		t.Fatal(err)
+	}
+	code, body := apiJSONCall(t, e, view, "GET", fmt.Sprintf("/api/v1/agents/%d", a.ID), "")
+	var agent struct {
+		Disks []struct {
+			Partitions []struct {
+				Role    string
+				Volumes []struct {
+					MountPoints []string `json:"mount_points"`
+					Label       string
+					Size        uint64
+					Layout      string
+					Disks       []int
+				}
+			}
+		}
+	}
+	if json.Unmarshal([]byte(body), &agent) != nil || code != 200 || len(agent.Disks) != 2 {
+		t.Fatalf("agent disks: %d %s", code, body)
+	}
+	for i, d := range agent.Disks {
+		p := d.Partitions[1]
+		if p.Role != "other" || len(p.Volumes) != 1 {
+			t.Fatalf("disk %d: %+v", i+1, p)
+		}
+		v := p.Volumes[0]
+		if v.Layout != "mirror" || v.MountPoints[0] != `D:\` || v.Label != "Date" || v.Size != 4000000000000 ||
+			len(v.Disks) != 2 || v.Disks[0] != 1 || v.Disks[1] != 2 {
+			t.Fatalf("disk %d volume: %+v", i+1, v)
+		}
+	}
+	if len(agent.Disks[0].Partitions[0].Volumes) != 0 {
+		t.Fatal("the LDM metadata partition holds no volume")
+	}
+}

@@ -156,6 +156,12 @@ func listDisksAndVolumes() ([]Disk, []dynVolume, error) {
 				Length: v.length, Extents: v.extents})
 		}
 	}
+	for i := range disks {
+		for j := range disks[i].Partitions {
+			p := &disks[i].Partitions[j]
+			p.Volumes = hostedVolumes(disks[i].Number, *p, dyn)
+		}
+	}
 	return disks, dyn, nil
 }
 

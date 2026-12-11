@@ -331,3 +331,46 @@ func readOwnPlex(layouts map[partKey]*dynLayout, noVolume func(vol int) bool) {
 		}
 	}
 }
+
+// hostedVolumes lists the volumes with a piece inside partition p of disk n.
+func hostedVolumes(n int, p Partition, vols []dynVolume) []HostedVolume {
+	if !isLDMData(p) {
+		return nil
+	}
+	var out []HostedVolume
+	for _, v := range vols {
+		inside := false
+		var disks []int
+		for _, e := range v.Extents {
+			if e.Disk == n && e.Offset < p.End() && e.Offset+e.Length > p.Offset {
+				inside = true
+			}
+			if !containsInt(disks, e.Disk) {
+				disks = append(disks, e.Disk)
+			}
+		}
+		if !inside {
+			continue
+		}
+		sort.Ints(disks)
+		layout := "multi-disk"
+		if v.supported() {
+			layout = "simple"
+			if v.mirror() {
+				layout = "mirror"
+			}
+		}
+		out = append(out, HostedVolume{MountPoints: v.Mounts, FileSystem: v.FS, Label: v.Label, Size: v.Length,
+			Layout: layout, Disks: disks})
+	}
+	return out
+}
+
+func containsInt(xs []int, x int) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}

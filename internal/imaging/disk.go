@@ -53,6 +53,23 @@ type Partition struct {
 	MountPoints    []string `json:"mount_points,omitempty"`
 	FileSystem     string   `json:"file_system,omitempty"`
 	Label          string   `json:"label,omitempty"`
+	// Volumes inside a dynamic disk partition (Unirea fork): a software
+	// mirror shows on each of its disks, with the same letter.
+	Volumes []HostedVolume `json:"volumes,omitempty"`
+}
+
+// HostedVolume is a volume that lives inside a dynamic disk partition.
+type HostedVolume struct {
+	MountPoints []string `json:"mount_points,omitempty"`
+	FileSystem  string   `json:"file_system,omitempty"`
+	Label       string   `json:"label,omitempty"`
+	Size        uint64   `json:"size"`
+	// Layout: "simple" (one disk), "mirror" (RAID 1: the same data on every
+	// disk, imaged once) or "multi-disk" (spanned, striped or RAID-5, imaged
+	// byte for byte).
+	Layout string `json:"layout"`
+	// Disks holding a piece of the volume, in order.
+	Disks []int `json:"disks"`
 }
 
 // Kind returns a short human description of the partition's role.

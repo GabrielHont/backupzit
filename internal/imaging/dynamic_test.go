@@ -304,3 +304,25 @@ func TestDynamicPlexesWithoutVolumeReadOnTheirOwn(t *testing.T) {
 		t.Fatalf("second plex reuses %d runs and reads %d blocks, want none and all 64", len(reuse), n)
 	}
 }
+
+func TestDynamicVolumesInTheDiskList(t *testing.T) {
+	d1 := ldmDisk(1, dataOff, dataLen)
+	mirror := mirrorVol(dataOff, dataOff)
+	mirror.Mounts, mirror.Label = []string{`D:\`}, "Date"
+	striped := dynVolume{FS: "NTFS", Length: 8 << 20, Mounts: []string{`E:\`}, Extents: []diskExtent{
+		{Disk: 3, Offset: 0, Length: 4 << 20}, {Disk: 1, Offset: dataOff + volLen, Length: 4 << 20}}}
+	other := dynVolume{FS: "NTFS", Length: 1 << 20, Extents: []diskExtent{{Disk: 5, Offset: 0, Length: 1 << 20}}}
+	got := hostedVolumes(1, d1.Partitions[2], []dynVolume{mirror, striped, other})
+	if len(got) != 2 {
+		t.Fatalf("volumes %+v", got)
+	}
+	if v := got[0]; v.Layout != "mirror" || !equalInts(v.Disks, []int{1, 2}) || v.Label != "Date" || v.Size != volLen {
+		t.Fatalf("mirror shown as %+v", v)
+	}
+	if v := got[1]; v.Layout != "multi-disk" || !equalInts(v.Disks, []int{1, 3}) {
+		t.Fatalf("striped volume shown as %+v", v)
+	}
+	if hostedVolumes(1, d1.Partitions[0], []dynVolume{mirror}) != nil {
+		t.Fatal("only LDM data partitions hold volumes")
+	}
+}

@@ -254,6 +254,19 @@ type apiPartition struct {
 	Label       string   `json:"label,omitempty"`
 	// Bootable: the active partition of an MBR disk (where BIOS starts Windows).
 	Bootable bool `json:"bootable,omitempty"`
+	// Volumes inside a dynamic disk partition (Unirea fork): a software
+	// mirror shows on each of its disks.
+	Volumes []apiVolume `json:"volumes,omitempty"`
+}
+
+type apiVolume struct {
+	MountPoints []string `json:"mount_points,omitempty"`
+	FileSystem  string   `json:"file_system,omitempty"`
+	Label       string   `json:"label,omitempty"`
+	Size        uint64   `json:"size"`
+	// Layout: simple, mirror (RAID 1, imaged once) or multi-disk.
+	Layout string `json:"layout"`
+	Disks  []int  `json:"disks"`
 }
 
 func toAPIDisks(a Agent) []apiDisk {
@@ -262,8 +275,13 @@ func toAPIDisks(a Agent) []apiDisk {
 		x := apiDisk{Number: d.Number, Model: d.Model, Size: d.Size, Style: d.Style, System: d.System, Bus: d.Bus,
 			InAllDisks: imaging.InAllDisks(d), Partitions: []apiPartition{}}
 		for _, p := range d.Partitions {
-			x.Partitions = append(x.Partitions, apiPartition{Number: p.Number, Size: p.Length, Role: partitionRole(p),
-				MountPoints: p.MountPoints, FileSystem: p.FileSystem, Label: p.Label, Bootable: p.Bootable})
+			ap := apiPartition{Number: p.Number, Size: p.Length, Role: partitionRole(p),
+				MountPoints: p.MountPoints, FileSystem: p.FileSystem, Label: p.Label, Bootable: p.Bootable}
+			for _, v := range p.Volumes {
+				ap.Volumes = append(ap.Volumes, apiVolume{MountPoints: v.MountPoints, FileSystem: v.FileSystem,
+					Label: v.Label, Size: v.Size, Layout: v.Layout, Disks: v.Disks})
+			}
+			x.Partitions = append(x.Partitions, ap)
 		}
 		out = append(out, x)
 	}

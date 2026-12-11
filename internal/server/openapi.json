@@ -4750,6 +4750,52 @@
                 "bootable": {
                   "type": "boolean",
                   "description": "Active partition of an MBR disk."
+                },
+                "volumes": {
+                  "type": "array",
+                  "description": "Unirea fork. Volumes inside a dynamic disk partition; a software mirror shows on each of its disks.",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "mount_points": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "file_system": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "size": {
+                        "type": "integer",
+                        "format": "int64"
+                      },
+                      "layout": {
+                        "type": "string",
+                        "enum": [
+                          "simple",
+                          "mirror",
+                          "multi-disk"
+                        ],
+                        "description": "mirror: RAID 1, the same data on every disk, imaged once. multi-disk: spanned, striped or RAID-5, imaged byte for byte."
+                      },
+                      "disks": {
+                        "type": "array",
+                        "items": {
+                          "type": "integer"
+                        },
+                        "description": "Disks holding a piece of the volume."
+                      }
+                    },
+                    "required": [
+                      "size",
+                      "layout",
+                      "disks"
+                    ]
+                  }
                 }
               },
               "required": [
