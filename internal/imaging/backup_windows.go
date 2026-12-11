@@ -3,6 +3,7 @@
 package imaging
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -53,7 +54,7 @@ func included(sel []int, n int) bool {
 // read from one VSS snapshot set, so the disks are consistent with each
 // other.
 func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.Snapshot, error) {
-	all, err := ListDisks()
+	all, dynVols, err := listDisksAndVolumes()
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +110,25 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 	var stats repo.SnapshotStats
 	addErr := func(item string, err error) { stats.Errors = append(stats.Errors, fmt.Sprintf("%s: %v", item, err)) }
 
+	// Volumes inside dynamic disk partitions (Unirea fork): each piece is
+	// checked against its volume first, and only the partitions included are
+	// mapped.
+	dynVols = checkPlexes(dynVols, disks, addErr)
+	layouts := planDynamic(disks, dynVols)
+	for _, disk := range disks {
+		for _, p := range disk.Partitions {
+			if !included(opts.Partitions, p.Number) {
+				delete(layouts, partKey{disk.Number, p.Number})
+			}
+		}
+	}
+	mapped := map[int]bool{}
+	for _, l := range layouts {
+		for _, sg := range l.segs {
+			mapped[sg.vol] = true
+		}
+	}
+
 	// Snapshot every included volume that VSS supports, of all disks at once.
 	var snaps *vss.Set
 	if opts.VSS {
@@ -118,6 +138,18 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 				if included(opts.Partitions, p.Number) && p.VolumeGUIDPath != "" && vssCapable(p.FileSystem) {
 					vols = append(vols, p.VolumeGUIDPath)
 				}
+			}
+		}
+		seen := map[string]bool{}
+		for _, v := range vols {
+			seen[strings.ToLower(v)] = true
+		}
+		for vi := range mapped {
+			// A dynamic volume that starts where its partition starts is
+			// listed on the partition too: snapshot it once.
+			if g := dynVols[vi].GUIDPath; vssCapable(dynVols[vi].FS) && !seen[strings.ToLower(g)] {
+				seen[strings.ToLower(g)] = true
+				vols = append(vols, g)
 			}
 		}
 		timeout := opts.VSSTimeout
@@ -138,14 +170,48 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 			s.close()
 		}
 	}()
+	volSources := map[int]*volSource{}
+	defer func() {
+		for _, v := range volSources {
+			v.close()
+		}
+	}()
+	for vi := range mapped {
+		v := dynVols[vi]
+		volSources[vi] = openVolume(v.GUIDPath, v.FS, volumeLabel(v), snaps, addErr)
+	}
+	readOwnPlex(layouts, func(vol int) bool { v := volSources[vol]; return v == nil || v.file == nil })
 	var total, done uint64
 	for _, disk := range disks {
 		for _, p := range disk.Partitions {
 			if included(opts.Partitions, p.Number) {
-				s := openPartition(p, snaps, addErr)
-				sources[[2]int{disk.Number, p.Number}] = s
+				k := partKey{disk.Number, p.Number}
+				var s *partSource
+				if l := layouts[k]; l != nil {
+					s = dynamicSource(l, p, volSources)
+				} else {
+					s = openPartition(p, snaps, addErr)
+				}
+				sources[k] = s
 				total += p.Length - s.skipped
 			}
+		}
+	}
+	// Only the read plexes of mirrors keep their block IDs until the end (a
+	// 4 TB partition has 4 million of them).
+	copied := map[partKey]bool{}
+	for _, s := range sources {
+		for _, ref := range s.reuse {
+			copied[partKey{ref.disk, ref.part}] = true
+		}
+	}
+	for k, s := range sources {
+		s.keepIDs = copied[k]
+		s.idsOf = func(k partKey) []repo.ID {
+			if t := sources[k]; t != nil {
+				return t.ids
+			}
+			return nil
 		}
 	}
 	progress := func(n uint64) {
@@ -181,6 +247,9 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 	}
 	for _, s := range sources {
 		s.close() // before the shadow copies are deleted
+	}
+	for _, v := range volSources {
+		v.close()
 	}
 	if err := snaps.Close(); err != nil {
 		addErr("vss", fmt.Errorf("delete snapshot: %w", err))
@@ -244,7 +313,7 @@ func imageDisk(ctx context.Context, r *repo.Repository, disk *Disk, parts []int,
 		}
 		stats.Files++
 		stats.Bytes += pi.StoredBytes
-		stats.BytesRead += pi.StoredBytes
+		stats.BytesRead += pi.StoredBytes - sources[[2]int{disk.Number, p.Number}].reused
 		img.Partitions = append(img.Partitions, pi)
 	}
 	return img, nil
@@ -270,6 +339,151 @@ type partSource struct {
 	m       *clusterMap // nil: every block is read as is
 	used    []bool
 	skipped uint64 // bytes never read: free space, page and hibernation files
+
+	// A dynamic disk partition (Unirea fork, dynamic.go): its volumes, and
+	// the blocks that take the blob ID of the read plex of a mirror.
+	dyn     *dynLayout
+	vols    map[int]*volSource
+	reuse   []reuseRun
+	reused  uint64 // bytes of the copied blocks that carry data
+	idsOf   func(partKey) []repo.ID
+	ids     []repo.ID // the blocks stored, kept when another plex copies them
+	keepIDs bool
+}
+
+// volSource is a volume of a dynamic disk partition: its shadow copy and
+// cluster map. Without a shadow copy the plex itself is read from the disk,
+// every block.
+type volSource struct {
+	vol  windows.Handle
+	file *os.File
+	dev  string
+	m    *clusterMap
+}
+
+func (v *volSource) close() {
+	if v.file != nil {
+		_ = v.file.Close()
+		v.file = nil
+	}
+}
+
+func volumeLabel(v dynVolume) string {
+	if len(v.Mounts) > 0 {
+		return strings.TrimRight(v.Mounts[0], `\`)
+	}
+	return v.GUIDPath
+}
+
+func openVolume(guidPath, fs, label string, snaps *vss.Set, addErr func(string, error)) *volSource {
+	v := &volSource{}
+	dev, ok := snaps.Device(guidPath)
+	if !ok {
+		// No shadow copy: read the live volume, every block. Through the
+		// volume a mirror still answers from the other disk when one cannot
+		// read a sector.
+		h, err := openDevice(strings.TrimSuffix(guidPath, `\`), false)
+		if err != nil {
+			addErr(label, fmt.Errorf("open volume, reading each disk on its own: %w", err))
+			return v
+		}
+		_, _ = ioctl(h, fsctlAllowExtendedDasdIO, nil, 0)
+		v.vol, v.file = h, os.NewFile(uintptr(h), "volume")
+		return v
+	}
+	h, err := openDevice(dev, false)
+	if err != nil {
+		addErr(label, fmt.Errorf("open shadow copy, reading live: %w", err))
+		return v
+	}
+	_, _ = ioctl(h, fsctlAllowExtendedDasdIO, nil, 0)
+	v.vol, v.dev, v.file = h, dev, os.NewFile(uintptr(h), "volume")
+	if !strings.EqualFold(fs, "NTFS") {
+		return v
+	}
+	m, err := readClusterMap(h)
+	if err != nil {
+		addErr(label, fmt.Errorf("cluster bitmap unavailable, imaging all blocks: %w", err))
+		return v
+	}
+	if _, err := freeSkippedFiles(dev, m); err != nil {
+		addErr(label, fmt.Errorf("page or hibernation file kept in the image: %w", err))
+	}
+	v.m = m
+	return v
+}
+
+// dynamicSource plans what is read of a dynamic disk partition.
+func dynamicSource(l *dynLayout, p Partition, vols map[int]*volSource) *partSource {
+	s := &partSource{dyn: l, vols: vols}
+	s.used, s.reuse, s.skipped = l.blocks(p.Length, BlockSize, func(vol int, off, n uint64) bool {
+		v := vols[vol]
+		return v == nil || v.m == nil || v.m.anyInUse(off, n)
+	})
+	return s
+}
+
+// checkPlexes keeps the volumes of dynamic disk partitions whose every
+// piece on the disks imaged starts with the volume's own first sector: proof
+// that the piece maps onto the volume byte for byte. A volume that fails is
+// left out, so its partition region is read as is.
+func checkPlexes(vols []dynVolume, disks []*Disk, addErr func(string, error)) []dynVolume {
+	var out []dynVolume
+	for _, v := range vols {
+		var pieces []diskExtent
+		var sector uint64 = 512
+		for _, e := range v.Extents {
+			d := findDisk(disks, e.Disk)
+			if d == nil {
+				continue
+			}
+			for _, p := range d.Partitions {
+				if isLDMData(p) && e.Offset >= p.Offset && e.Offset < p.End() {
+					pieces = append(pieces, e)
+					sector = max(sector, uint64(d.SectorSize))
+				}
+			}
+		}
+		if len(pieces) == 0 {
+			continue
+		}
+		if err := samePlexes(v, pieces, sector); err != nil {
+			addErr(volumeLabel(v), fmt.Errorf("dynamic volume read as is: %w", err))
+			continue
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func samePlexes(v dynVolume, pieces []diskExtent, sector uint64) error {
+	h, err := openDevice(strings.TrimSuffix(v.GUIDPath, `\`), false)
+	if err != nil {
+		return fmt.Errorf("open volume: %w", err)
+	}
+	vf := os.NewFile(uintptr(h), "volume")
+	defer vf.Close()
+	want := make([]byte, sector)
+	if _, err := vf.ReadAt(want, 0); err != nil {
+		return fmt.Errorf("read volume: %w", err)
+	}
+	for _, e := range pieces {
+		dh, err := openDevice(physicalDrivePath(e.Disk), false)
+		if err != nil {
+			return fmt.Errorf("open disk %d: %w", e.Disk, err)
+		}
+		df := os.NewFile(uintptr(dh), physicalDrivePath(e.Disk))
+		got := make([]byte, sector)
+		_, err = df.ReadAt(got, int64(e.Offset)) // #nosec G115 -- disk offsets, far below 2^63
+		_ = df.Close()
+		if err != nil {
+			return fmt.Errorf("read disk %d: %w", e.Disk, err)
+		}
+		if !bytes.Equal(got, want) {
+			return fmt.Errorf("disk %d at %d does not hold the volume", e.Disk, e.Offset)
+		}
+	}
+	return nil
 }
 
 func (s *partSource) close() {
@@ -326,6 +540,9 @@ func imagePartition(ctx context.Context, r *repo.Repository, disk *os.File, p Pa
 	} else {
 		pi.Method = "full"
 	}
+	if s.dyn != nil {
+		src, pi.Source, pi.Method = s.dynamicReader(src)
+	}
 
 	sal := &salvager{
 		read: func(buf []byte, off int64) error {
@@ -342,6 +559,13 @@ func imagePartition(ctx context.Context, r *repo.Repository, disk *os.File, p Pa
 			}
 			if s.m != nil {
 				s.m.zeroFree(buf, uint64(off)) // #nosec G115 -- offsets in a partition, never negative
+			}
+			if s.dyn != nil {
+				s.dyn.zeroFree(buf, uint64(off), func(vol int, b []byte, volOff uint64) { // #nosec G115 -- offsets in a partition, never negative
+					if v := s.vols[vol]; v != nil && v.m != nil {
+						v.m.zeroFree(b, volOff)
+					}
+				})
 			}
 			return nil
 		},
@@ -360,9 +584,61 @@ func imagePartition(ctx context.Context, r *repo.Repository, disk *os.File, p Pa
 		}
 		addErr(partitionLabel(*pi), errors.New(sal.report(files)))
 	}
+	// The plexes of a mirror that are not read take the read plex's blocks.
+	carried, err := copyPlexBlocks(ids, s.reuse, s.idsOf)
+	if err != nil {
+		return err
+	}
+	// A restore writes the copied blocks too: they count in its total.
+	s.reused = carried * BlockSize
+	stored += s.reused
+	if s.keepIDs {
+		s.ids = ids
+	}
 	pi.StoredBytes += stored
 	pi.Maps, err = r.SaveBlockMap(ctx, ids)
 	return err
+}
+
+type readerAtFunc func(buf []byte, off int64) (int, error)
+
+func (f readerAtFunc) ReadAt(buf []byte, off int64) (int, error) { return f(buf, off) }
+
+// dynamicReader reads a dynamic disk partition: volume bytes from each
+// volume's shadow copy (or, without one, from the plex on the disk), the rest
+// from the partition.
+func (s *partSource) dynamicReader(part io.ReaderAt) (io.ReaderAt, string, string) {
+	// "vss" only when every volume of the partition is read from its shadow
+	// copy; "used-blocks" when a file system map left free clusters out.
+	source, method := "vss", "full"
+	starts := map[int]uint64{}
+	for _, sg := range s.dyn.segs {
+		starts[sg.vol] = sg.start
+		v := s.vols[sg.vol]
+		if v == nil || v.dev == "" {
+			source = "live"
+		}
+		if v != nil && v.m != nil {
+			method = "used-blocks"
+		}
+	}
+	readPart := func(b []byte, off uint64) error {
+		_, err := part.ReadAt(b, int64(off)) // #nosec G115 -- offsets in a partition, far below 2^63
+		return err
+	}
+	return readerAtFunc(func(buf []byte, off int64) (int, error) {
+		err := s.dyn.read(buf, uint64(off), func(vol int, b []byte, volOff uint64) error { // #nosec G115 -- offsets in a partition, never negative
+			if v := s.vols[vol]; v != nil && v.file != nil {
+				_, err := v.file.ReadAt(b, int64(volOff)) // #nosec G115 -- offsets in a volume, far below 2^63
+				return err
+			}
+			return readPart(b, starts[vol]+volOff)
+		}, readPart)
+		if err != nil {
+			return 0, err
+		}
+		return len(buf), nil
+	}), source, method
 }
 
 // badMedia tells a sector the disk cannot read from other read errors.

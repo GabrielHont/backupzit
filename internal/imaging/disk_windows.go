@@ -107,9 +107,16 @@ func physicalDrivePath(n int) string { return fmt.Sprintf(`\\.\PhysicalDrive%d`,
 
 // ListDisks returns all physical disks with their partitions and volumes.
 func ListDisks() ([]Disk, error) {
+	disks, _, err := listDisksAndVolumes()
+	return disks, err
+}
+
+// listDisksAndVolumes also returns every volume with its pieces on the
+// disks, for the volumes inside dynamic disk partitions (dynamic.go).
+func listDisksAndVolumes() ([]Disk, []dynVolume, error) {
 	vols, err := listVolumes()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var disks []Disk
 	for n := 0; n < 64; n++ {
@@ -119,14 +126,14 @@ func ListDisks() ([]Disk, error) {
 				continue
 			}
 			if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-				return nil, fmt.Errorf("reading disks requires administrator rights: %w", err)
+				return nil, nil, fmt.Errorf("reading disks requires administrator rights: %w", err)
 			}
 			continue
 		}
 		d, err := readDisk(h, n)
 		_ = windows.CloseHandle(h)
 		if err != nil {
-			return nil, fmt.Errorf("disk %d: %w", n, err)
+			return nil, nil, fmt.Errorf("disk %d: %w", n, err)
 		}
 		for i := range d.Partitions {
 			p := &d.Partitions[i]
@@ -142,7 +149,14 @@ func ListDisks() ([]Disk, error) {
 		d.System = systemDisk(d)
 		disks = append(disks, d)
 	}
-	return disks, nil
+	var dyn []dynVolume
+	for _, v := range vols {
+		if len(v.extents) > 0 {
+			dyn = append(dyn, dynVolume{GUIDPath: v.guidPath, Mounts: v.mounts, FS: v.fs, Label: v.label,
+				Length: v.length, Extents: v.extents})
+		}
+	}
+	return disks, dyn, nil
 }
 
 func systemDisk(d Disk) bool {
@@ -255,11 +269,15 @@ func storageInfo(h windows.Handle) (model, bus string) {
 
 type volumeInfo struct {
 	guidPath string // \\?\Volume{...}\
-	disk     int
+	disk     int    // for a volume in one piece; -1 otherwise
 	offset   uint64
 	mounts   []string
 	fs       string
 	label    string
+	// Unirea fork: every piece of the volume and its length, so volumes of
+	// dynamic disks (mirrors included) can be mapped (dynamic.go).
+	extents []diskExtent
+	length  uint64
 }
 
 func listVolumes() ([]volumeInfo, error) {
@@ -294,12 +312,26 @@ func describeVolume(guidPath string) (volumeInfo, bool) {
 		}
 	}
 	ext, err := ioctl(h, ioctlVolumeGetVolumeDiskExtents, nil, 256)
-	_ = windows.CloseHandle(h)
-	if err != nil || len(ext) < 32 || binary.LittleEndian.Uint32(ext[0:4]) != 1 {
-		return v, false // spanned/dynamic volumes are not supported
+	if li, lerr := ioctl(h, ioctlDiskGetLengthInfo, nil, 8); lerr == nil && len(li) >= 8 {
+		v.length = binary.LittleEndian.Uint64(li[0:8])
 	}
-	v.disk = int(binary.LittleEndian.Uint32(ext[8:12]))
-	v.offset = binary.LittleEndian.Uint64(ext[16:24])
+	_ = windows.CloseHandle(h)
+	if err != nil || len(ext) < 32 {
+		return v, false
+	}
+	// VOLUME_DISK_EXTENTS: the count, 4 bytes of padding, then DISK_EXTENT
+	// entries of 24 bytes (disk number, padding, offset, length).
+	count := int(binary.LittleEndian.Uint32(ext[0:4]))
+	for i := 0; i < count && 8+(i+1)*24 <= len(ext); i++ {
+		e := ext[8+i*24 : 8+(i+1)*24]
+		v.extents = append(v.extents, diskExtent{Disk: int(binary.LittleEndian.Uint32(e[0:4])),
+			Offset: binary.LittleEndian.Uint64(e[8:16]), Length: binary.LittleEndian.Uint64(e[16:24])})
+	}
+	if count == 1 && len(v.extents) == 1 {
+		v.disk, v.offset = v.extents[0].Disk, v.extents[0].Offset
+	} else if len(v.extents) != count {
+		v.extents = nil // a short answer: not a volume we can map
+	}
 
 	names := make([]uint16, 1024)
 	var n uint32
