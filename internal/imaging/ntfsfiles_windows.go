@@ -29,12 +29,22 @@ func freeSkippedFiles(dev string, m *clusterMap) (uint64, error) {
 	var errs []error
 	for _, name := range skippedFiles {
 		n, err := freeFile(dev+`\`+name, m, name == "hiberfil.sys")
-		if err != nil && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && !errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+		if err != nil && !keptQuietly(err) {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		}
 		total += n
 	}
 	return total, errors.Join(errs...)
+}
+
+// keptQuietly tells the errors that are no problem for the copy: the file is
+// missing, or Windows does not let it be opened on the snapshot (on some
+// machines hiberfil.sys answers "Access is denied" even to SYSTEM). The file
+// then stays in the image as it is, which only makes the copy a bit larger,
+// so the copy is not marked with a warning for it.
+func keptQuietly(err error) bool {
+	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
 // hiberHead is how much of the start of the hibernation file is stored as
