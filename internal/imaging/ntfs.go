@@ -571,6 +571,19 @@ func OpenSnapshotVolume(ctx context.Context, r *repo.Repository, sn *repo.Snapsh
 	for i := range sn.Images[img].Partitions {
 		p := &sn.Images[img].Partitions[i]
 		if p.Number == part {
+			if p.FileSystem == "" && p.Included && IsLDMDataImage(p) {
+				// A dynamic disk's data partition (Unirea fork, 16 December
+				// 2026): opened when its volume, one plex of a mirror, starts
+				// where the partition starts; anything else is not an NTFS
+				// boot sector there and fails to open.
+				q := *p
+				q.FileSystem = "NTFS"
+				v, err := OpenVolume(ctx, r, &q)
+				if err != nil {
+					return p, nil, fmt.Errorf("dynamic disk partition %d: %w", part, err)
+				}
+				return &q, v, nil
+			}
 			v, err := OpenVolume(ctx, r, p)
 			return p, v, err
 		}

@@ -101,13 +101,19 @@ func (s *Server) registerAPIImage(mux *http.ServeMux) {
 			return nil, err
 		}
 		out := []apiImageDisk{}
+		hosted := s.hostedVolumes(r.Context(), run)
 		for _, d := range imageDetails(run) {
 			disk := apiImageDisk{Index: d.Index, Number: d.Number, Model: d.Model, Size: d.Size, Style: d.Style, Partitions: []apiImagePartition{}}
 			for _, p := range d.Partitions {
-				disk.Partitions = append(disk.Partitions, apiImagePartition{
-					Ref: imaging.PartRef(d.Index, p.Number), Number: p.Number, Size: p.Length, MountPoints: p.MountPoints,
+				ref := imaging.PartRef(d.Index, p.Number)
+				part := apiImagePartition{
+					Ref: ref, Number: p.Number, Size: p.Length, MountPoints: p.MountPoints,
 					Label: p.Label, FileSystem: p.FileSystem, Included: p.Included, Browsable: p.Included && p.FileSystem == "NTFS",
-				})
+				}
+				if v, ok := hosted[ref]; ok {
+					part.MountPoints, part.Label, part.FileSystem, part.Browsable = v.MountPoints, v.Label, "NTFS", true
+				}
+				disk.Partitions = append(disk.Partitions, part)
 			}
 			out = append(out, disk)
 		}
@@ -122,7 +128,7 @@ func (s *Server) registerAPIImage(mux *http.ServeMux) {
 		if err != nil {
 			return nil, apiErr(400, "part is required (a ref from /image)")
 		}
-		if err := browsablePart(run, ref); err != nil {
+		if err := s.browsableOrHosted(r.Context(), run, ref); err != nil {
 			return nil, err
 		}
 		dir, err := imagePath(r.URL.Query().Get("path"))
@@ -158,7 +164,7 @@ func (s *Server) registerAPIImage(mux *http.ServeMux) {
 		if err != nil {
 			return nil, apiErr(400, "part is required (a ref from /image)")
 		}
-		if err := browsablePart(run, ref); err != nil {
+		if err := s.browsableOrHosted(r.Context(), run, ref); err != nil {
 			return nil, err
 		}
 		if len(q["path"]) == 0 || len(q["path"]) > 1000 {

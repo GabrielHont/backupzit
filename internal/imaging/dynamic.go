@@ -30,6 +30,11 @@ const (
 	mbrTypeLDM         = 0x42
 )
 
+// IsLDMDataImage tells an imaged partition that holds dynamic volumes.
+func IsLDMDataImage(p *repo.PartitionImage) bool {
+	return strings.EqualFold(p.GPTType, GPTTypeLDMData) || (p.GPTType == "" && p.MBRType == mbrTypeLDM)
+}
+
 // isLDMData tells a partition that holds dynamic volumes.
 func isLDMData(p Partition) bool {
 	return strings.EqualFold(p.GPTType, GPTTypeLDMData) || (p.GPTType == "" && p.MBRType == mbrTypeLDM)
