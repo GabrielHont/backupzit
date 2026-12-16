@@ -13,17 +13,17 @@ import (
 // image keeps a dynamic disk's "LDM data" partition whole, with no file
 // system of its own, so its volume (a software mirror like ContAssist's E:)
 // was never offered for browsing. The computer's disk list says which
-// volume such a partition holds. Only a mirror is offered: each of its disks
-// holds the whole volume in one piece, while a simple volume may be in
-// several pieces that this reader would not put together. The volume is
-// opened at the partition's start; if it is not there, opening fails with an
-// error (it is not an NTFS boot sector), it never reads other data. A mirror
-// is offered once, on the first of its disks that the image holds.
+// volume such a partition holds, and its size. Only a mirror is offered: each
+// of its disks holds the whole volume in one piece, while a simple volume may
+// be in several pieces that this reader would not put together. The volume is
+// found by its boot sector (imaging.OpenHostedVolume). A mirror is offered
+// once, on the first of its disks that the image holds.
 
 // hostedVolume is the volume a dynamic disk partition of an image holds.
 type hostedVolume struct {
 	MountPoints []string
 	Label       string
+	Size        uint64
 }
 
 // hostedVolumes maps the partition refs of run's dynamic disk partitions to
@@ -63,7 +63,7 @@ func (s *Server) hostedVolumes(ctx context.Context, run Run) map[int]hostedVolum
 				continue
 			}
 			offered[id] = true
-			out[imaging.PartRef(d.Index, p.Number)] = hostedVolume{MountPoints: v.MountPoints, Label: v.Label}
+			out[imaging.PartRef(d.Index, p.Number)] = hostedVolume{MountPoints: v.MountPoints, Label: v.Label, Size: v.Size}
 		}
 	}
 	return out

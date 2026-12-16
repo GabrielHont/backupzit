@@ -267,6 +267,9 @@ type Volume struct {
 	ctx *ntfs.NTFSContext
 	mu  sync.Mutex       // go-ntfs contexts are not safe for concurrent use
 	pr  *PartitionReader // the image under it, when opened from a repository
+	// base is where the volume starts in the partition: 0, except for the
+	// volume of a dynamic disk partition (OpenHostedVolume).
+	base int64
 }
 
 // SetReadAhead makes forward reads of the volume load up to n blocks ahead
@@ -571,19 +574,6 @@ func OpenSnapshotVolume(ctx context.Context, r *repo.Repository, sn *repo.Snapsh
 	for i := range sn.Images[img].Partitions {
 		p := &sn.Images[img].Partitions[i]
 		if p.Number == part {
-			if p.FileSystem == "" && p.Included && IsLDMDataImage(p) {
-				// A dynamic disk's data partition (Unirea fork, 16 December
-				// 2026): opened when its volume, one plex of a mirror, starts
-				// where the partition starts; anything else is not an NTFS
-				// boot sector there and fails to open.
-				q := *p
-				q.FileSystem = "NTFS"
-				v, err := OpenVolume(ctx, r, &q)
-				if err != nil {
-					return p, nil, fmt.Errorf("dynamic disk partition %d: %w", part, err)
-				}
-				return &q, v, nil
-			}
 			v, err := OpenVolume(ctx, r, p)
 			return p, v, err
 		}
@@ -647,7 +637,7 @@ func (v *Volume) ReadEntry(e Entry) (io.Reader, error) {
 	if err == nil {
 		data, err = ntfs.OpenStream(v.ctx, mft, ntfs.ATTR_TYPE_DATA, ntfs.WILDCARD_STREAM_ID, ntfs.WILDCARD_STREAM_NAME)
 	}
-	if err == nil && v.pr != nil && v.pr.aheadOn() {
+	if err == nil && v.pr != nil && v.base == 0 && v.pr.aheadOn() {
 		runs = fileRuns(v.ctx, mft)
 	}
 	v.mu.Unlock()

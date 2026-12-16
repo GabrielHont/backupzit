@@ -287,7 +287,13 @@ func (s *Server) imageVolume(ctx context.Context, run Run, part int) (*imaging.V
 		c.release(nil, cr)
 		return nil, nil, none, err
 	}
-	p, v, err := imaging.OpenSnapshotVolume(context.WithoutCancel(ctx), cr.r, sn, part)
+	var p *repo.PartitionImage
+	var v *imaging.Volume
+	if hv, ok := s.hostedVolumes(ctx, run)[part]; ok {
+		p, v, err = imaging.OpenHostedVolume(context.WithoutCancel(ctx), cr.r, sn, part, hv.Size)
+	} else {
+		p, v, err = imaging.OpenSnapshotVolume(context.WithoutCancel(ctx), cr.r, sn, part)
+	}
 	if err != nil {
 		c.release(nil, cr)
 		return nil, nil, none, err
