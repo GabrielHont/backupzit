@@ -70,6 +70,7 @@ func run() error {
 	healthcheck := flag.Bool("healthcheck", false, "container image: exit 0 when the console answers on its listen address (used by HEALTHCHECK)")
 	showInitial := flag.Bool("initial-password", false, "print the generated first password of user 'admin' (while it is still in use) and exit")
 	freeSpace := flag.Int64("free-unused-space", 0, "delete, in the repositories of this agent (its ID), the data no backup uses, then exit (Unirea fork); the backups are not touched")
+	checkBlob := flag.String("check-blob", "", "with --free-unused-space <agent>: only read; verify again the packs holding the blob whose ID starts with this, and list the backups that use it, then exit (Unirea fork)")
 	freeDryRun := flag.Bool("dry-run", false, "with --free-unused-space: only count what would be freed")
 	freeRepack := flag.Bool("repack", false, "with --free-unused-space: also rewrite packs partly used (slower)")
 	restorePre := flag.String("restore-pre-upgrade", "", "container image: load the copy of the console made before an update (a folder in <data-dir>/pre-upgrade) and exit; run it with the image of the version the copy was made from")
@@ -164,7 +165,7 @@ func run() error {
 	var updatedFrom string
 	// A one-off command next to the running console leaves its version file
 	// and pre-update copies alone.
-	if server.InContainer() && *freeSpace == 0 {
+	if server.InContainer() && *freeSpace == 0 && *checkBlob == "" {
 		// A new image updates the database on its first start: keep a copy
 		// of the console from before, for going back to the previous image.
 		dir, from, err := server.PreUpgradeCopy(ctx, *dbURL, *dataDir, version)
@@ -204,6 +205,9 @@ func run() error {
 		}
 		fmt.Println("password for 'admin' updated")
 		return nil
+	}
+	if *checkBlob != "" {
+		return server.CheckBlob(ctx, store, *freeSpace, *checkBlob, func(m string) { log.Info("check blob", "msg", m) })
 	}
 	if *freeSpace != 0 {
 		return server.FreeUnusedSpace(ctx, store, *freeSpace, *freeDryRun, *freeRepack, func(m string) { log.Info("free unused space", "msg", m) })
