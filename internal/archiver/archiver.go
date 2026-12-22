@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"io/fs"
 	"os"
@@ -149,7 +150,10 @@ func Run(ctx context.Context, r *repo.Repository, opts Options) (*repo.Snapshot,
 		treeID = *n.Subtree
 		opts.Paths = []string{"/"}
 	} else {
-		root := buildVTree(abs)
+		root, err := buildVTree(abs)
+		if err != nil {
+			return nil, err
+		}
 		var parentTree *repo.Tree
 		if opts.Parent != nil {
 			t, err := r.LoadTree(ctx, opts.Parent.Tree)
@@ -250,12 +254,15 @@ type vdir struct {
 	children map[string]*vdir
 }
 
-func buildVTree(paths []string) *vdir {
+func buildVTree(paths []string) (*vdir, error) {
 	root := &vdir{children: map[string]*vdir{}}
 	for _, p := range paths {
 		comps, err := fsutil.SnapshotComponents(p)
-		if err != nil || len(comps) == 0 {
-			continue
+		if err == nil && len(comps) == 0 {
+			err = errors.New("not a folder or file that can be backed up")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err) // never leave a source out silently
 		}
 		cur := root
 		for i, c := range comps {
@@ -272,7 +279,7 @@ func buildVTree(paths []string) *vdir {
 		cur.source = true
 		cur.children = nil
 	}
-	return root
+	return root, nil
 }
 
 func (a *Archiver) saveVDir(ctx context.Context, d *vdir, parent *repo.Tree) (repo.ID, error) {
@@ -466,7 +473,47 @@ type repoError struct{ err error }
 
 func (e *repoError) Error() string { return e.err.Error() }
 
-func (a *Archiver) archiveFile(ctx context.Context, p string, fi fs.FileInfo, n *repo.Node, parent *repo.Node) error {
+// openDatabases are the files programs keep open for days and write in place.
+// Windows updates the time of such a file only when it is closed, and its
+// size stays the same, so by size and time alone every backup would keep the
+// contents of the first one (Unirea fork). They are always read again; what
+// did not change is not stored again.
+var openDatabases = map[string]bool{
+	".mdf": true, ".ndf": true, ".ldf": true, ".fdb": true, ".gdb": true, ".ib": true, ".ibd": true,
+	".mdb": true, ".accdb": true, ".sqlite": true, ".sqlite3": true, ".db": true, ".db3": true, ".dbf": true,
+	".cdx": true, ".edb": true, ".myd": true, ".myi": true, ".nsf": true, ".pst": true, ".ost": true,
+	".vhd": true, ".vhdx": true, ".avhdx": true, ".vmdk": true, ".vdi": true, ".qcow2": true,
+}
+
+// readAgainDays is how often every other file is read again even if its size
+// and time say it did not change: a program can keep any file open, whatever
+// its name. Each file has its day; the first backup on or after it reads the
+// file, so weekly backups read every file in time too.
+const readAgainDays = 30
+
+func (a *Archiver) readAgain(p string, now time.Time) bool {
+	if openDatabases[strings.ToLower(filepath.Ext(p))] {
+		return true
+	}
+	if a.opts.Parent == nil {
+		return false
+	}
+	today, last := now.Unix()/86400, a.opts.Parent.Time.Unix()/86400
+	if today-last >= readAgainDays {
+		return true
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(p))
+	slot := int64(h.Sum32() % readAgainDays)
+	for d := last + 1; d <= today; d++ {
+		if d%readAgainDays == slot {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Archiver) archiveFile(ctx context.Context, p string, fi fs.FileInfo, n *repo.Node, parent *repo.Node) (err error) {
 	size := uint64(fi.Size()) // #nosec G115 -- file sizes and counts are not negative
 	n.Size = size
 	a.stats.Files++
@@ -483,6 +530,9 @@ func (a *Archiver) archiveFile(ctx context.Context, p string, fi fs.FileInfo, n 
 			return nil
 		}
 		defer func() {
+			if err != nil {
+				return // cut short: the other links must read it again
+			}
 			if a.links == nil {
 				a.links = map[string]*repo.Node{}
 			}
@@ -490,16 +540,11 @@ func (a *Archiver) archiveFile(ctx context.Context, p string, fi fs.FileInfo, n 
 			a.links[n.Unix.LinkKey] = &cp
 		}()
 	}
-	if parent != nil && parent.Type == repo.NodeFile && parent.Size == size &&
+	if parent != nil && parent.Type == repo.NodeFile && parent.Size == size && !a.readAgain(p, time.Now()) &&
 		parent.ModTime.Equal(n.ModTime) && a.allBlobsKnown(parent.Content) {
 		n.Content = parent.Content
 		a.stats.FilesSkipped++
 		return nil
-	}
-	if parent != nil {
-		a.stats.FilesChanged++
-	} else {
-		a.stats.FilesNew++
 	}
 
 	f, err := os.Open(a.src(p))
@@ -525,6 +570,14 @@ func (a *Archiver) archiveFile(ctx context.Context, p string, fi fs.FileInfo, n 
 		n.Content = append(n.Content, id)
 	}
 	a.stats.BytesRead += read
+	switch {
+	case parent == nil:
+		a.stats.FilesNew++
+	case parent.Type == repo.NodeFile && slices.Equal(parent.Content, n.Content):
+		a.stats.FilesSkipped++ // read again, the same
+	default:
+		a.stats.FilesChanged++
+	}
 	if read != size {
 		// File changed while reading; the stored content is what we read.
 		n.Size = read

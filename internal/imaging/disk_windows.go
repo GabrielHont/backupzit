@@ -107,18 +107,20 @@ func physicalDrivePath(n int) string { return fmt.Sprintf(`\\.\PhysicalDrive%d`,
 
 // ListDisks returns all physical disks with their partitions and volumes.
 func ListDisks() ([]Disk, error) {
-	disks, _, err := listDisksAndVolumes()
+	disks, _, _, err := listDisksAndVolumes()
 	return disks, err
 }
 
 // listDisksAndVolumes also returns every volume with its pieces on the
-// disks, for the volumes inside dynamic disk partitions (dynamic.go).
-func listDisksAndVolumes() ([]Disk, []dynVolume, error) {
+// disks, for the volumes inside dynamic disk partitions (dynamic.go), and
+// the errors of the disks that are there but cannot be opened.
+func listDisksAndVolumes() ([]Disk, []dynVolume, map[int]error, error) {
 	vols, err := listVolumes()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var disks []Disk
+	unread := map[int]error{}
 	for n := 0; n < 64; n++ {
 		h, err := openDevice(physicalDrivePath(n), false)
 		if err != nil {
@@ -126,14 +128,18 @@ func listDisksAndVolumes() ([]Disk, []dynVolume, error) {
 				continue
 			}
 			if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-				return nil, nil, fmt.Errorf("reading disks requires administrator rights: %w", err)
+				return nil, nil, nil, fmt.Errorf("reading disks requires administrator rights: %w", err)
+			}
+			// An empty card reader is no disk to back up.
+			if !errors.Is(err, windows.ERROR_NO_MEDIA_IN_DRIVE) {
+				unread[n] = err
 			}
 			continue
 		}
 		d, err := readDisk(h, n)
 		_ = windows.CloseHandle(h)
 		if err != nil {
-			return nil, nil, fmt.Errorf("disk %d: %w", n, err)
+			return nil, nil, nil, fmt.Errorf("disk %d: %w", n, err)
 		}
 		for i := range d.Partitions {
 			p := &d.Partitions[i]
@@ -162,7 +168,7 @@ func listDisksAndVolumes() ([]Disk, []dynVolume, error) {
 			p.Volumes = hostedVolumes(disks[i].Number, *p, dyn)
 		}
 	}
-	return disks, dyn, nil
+	return disks, dyn, unread, nil
 }
 
 func systemDisk(d Disk) bool {

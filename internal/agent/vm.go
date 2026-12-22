@@ -82,6 +82,9 @@ func (a *Agent) vmBackup(ctx context.Context, run api.Run) api.RunResult {
 		return failed(err)
 	}
 	defer lock.Unlock()
+	if err := a.beforeBackup(ctx, r, run); err != nil {
+		return failed(err)
+	}
 	var lastLog time.Time
 	tags := []string{fmt.Sprintf("run:%d", run.ID), jobTag(run.JobID)}
 	prog := func(done, total uint64) {

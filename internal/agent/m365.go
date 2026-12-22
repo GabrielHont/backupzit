@@ -28,6 +28,9 @@ func (a *Agent) m365Backup(ctx context.Context, run api.Run) api.RunResult {
 		return failed(err)
 	}
 	defer lock.Unlock()
+	if err := a.beforeBackup(ctx, r, run); err != nil {
+		return failed(err)
+	}
 	parent, err := lastJobSnapshot(ctx, r, run.JobID)
 	if err != nil {
 		return failed(err)

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 
 	"golang.org/x/sys/windows"
 )
@@ -22,19 +23,42 @@ const (
 // several GB that change every day, so every night they were uploaded again.
 var skippedFiles = []string{"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
 
-// freeSkippedFiles marks the clusters of skippedFiles on the snapshot
-// device dev as free in m and returns how many bytes that leaves out.
-func freeSkippedFiles(dev string, m *clusterMap) (uint64, error) {
+// freeSkippedFiles marks the clusters of skippedFiles and of the shadow copy
+// storage on the snapshot device dev, open as vol, as free in m and returns
+// how many bytes that leaves out.
+func freeSkippedFiles(dev string, vol io.ReaderAt, m *clusterMap) (uint64, error) {
 	var total uint64
 	var errs []error
+	table, tableErr := openFileTable(vol)
 	for _, name := range skippedFiles {
-		n, err := freeFile(dev+`\`+name, m, name == "hiberfil.sys")
+		var head uint64
+		if name == "hiberfil.sys" {
+			head = hiberHead
+		}
+		n, err := freeFile(dev+`\`+name, m, head)
+		if refused(err) && tableErr == nil {
+			// Windows will not open it: find it in the file table.
+			n, err = table.free(name, m, head)
+			if err != nil {
+				err = nil // it stays in the image, see keptQuietly
+			}
+		}
 		if err != nil && !keptQuietly(err) {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		}
 		total += n
 	}
+	if tableErr == nil {
+		if n, err := table.freeShadowStorage(m); err == nil {
+			total += n
+		}
+	}
 	return total, errors.Join(errs...)
+}
+
+// refused tells that Windows does not let the file be opened.
+func refused(err error) bool {
+	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
 }
 
 // keptQuietly tells the errors that are no problem for the copy: the file is
@@ -43,15 +67,10 @@ func freeSkippedFiles(dev string, m *clusterMap) (uint64, error) {
 // then stays in the image as it is, which only makes the copy a bit larger,
 // so the copy is not marked with a warning for it.
 func keptQuietly(err error) bool {
-	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) ||
-		errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
+	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || refused(err)
 }
 
-// hiberHead is how much of the start of the hibernation file is stored as
-// zeros (its header is in the first page).
-const hiberHead = 64 << 10
-
-func freeFile(path string, m *clusterMap, blankHead bool) (uint64, error) {
+func freeFile(path string, m *clusterMap, head uint64) (uint64, error) {
 	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return 0, err
@@ -80,29 +99,7 @@ func freeFile(path string, m *clusterMap, blankHead bool) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	for _, e := range extents {
-		if e.lcn+e.n > m.clusters || e.lcn+e.n < e.lcn {
-			return 0, fmt.Errorf("clusters %d+%d outside the volume, kept", e.lcn, e.n)
-		}
-	}
-	var freed uint64
-	for _, e := range extents {
-		m.free(e.lcn, e.n)
-		freed += e.n * m.size
-	}
-	if blankHead {
-		left := (hiberHead + m.size - 1) / m.size
-		for _, e := range extents {
-			if left == 0 {
-				break
-			}
-			n := min(e.n, left)
-			m.blank(e.lcn, n)
-			freed -= n * m.size
-			left -= n
-		}
-	}
-	return freed, nil
+	return m.leaveOut(extents, head)
 }
 
 // fileExtents lists where a file's clusters are on the volume

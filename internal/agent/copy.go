@@ -38,6 +38,9 @@ func (a *Agent) copyRun(ctx context.Context, run api.Run) api.RunResult {
 		return failed(err)
 	}
 	defer dstLock.Unlock()
+	if err := a.beforeBackup(ctx, dst, run); err != nil {
+		return failed(err)
+	}
 
 	all, err := src.ListSnapshots(ctx)
 	if err != nil {

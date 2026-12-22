@@ -54,7 +54,7 @@ func included(sel []int, n int) bool {
 // read from one VSS snapshot set, so the disks are consistent with each
 // other.
 func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.Snapshot, error) {
-	all, dynVols, err := listDisksAndVolumes()
+	all, dynVols, unread, err := listDisksAndVolumes()
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +109,14 @@ func Backup(ctx context.Context, r *repo.Repository, opts BackupOptions) (*repo.
 	before := r.Stats()
 	var stats repo.SnapshotStats
 	addErr := func(item string, err error) { stats.Errors = append(stats.Errors, fmt.Sprintf("%s: %v", item, err)) }
+
+	// "All disks" with one that cannot be opened is not all of them: the
+	// backup of the others goes on, but not as if it were complete.
+	if opts.Disk == AllDisks && len(opts.Disks) == 0 {
+		for n, err := range unread {
+			addErr(physicalDrivePath(n), fmt.Errorf("the disk cannot be opened, not backed up: %w", err))
+		}
+	}
 
 	// Volumes inside dynamic disk partitions (Unirea fork): each piece is
 	// checked against its volume first, and only the partitions included are
@@ -406,7 +414,7 @@ func openVolume(guidPath, fs, label string, snaps *vss.Set, addErr func(string, 
 		addErr(label, fmt.Errorf("cluster bitmap unavailable, imaging all blocks: %w", err))
 		return v
 	}
-	if _, err := freeSkippedFiles(dev, m); err != nil {
+	if _, err := freeSkippedFiles(dev, v.file, m); err != nil {
 		addErr(label, fmt.Errorf("page or hibernation file kept in the image: %w", err))
 	}
 	v.m = m
@@ -513,7 +521,7 @@ func openPartition(p Partition, snaps *vss.Set, addErr func(string, error)) *par
 		addErr(label, fmt.Errorf("cluster bitmap unavailable, imaging all blocks: %w", err))
 		return s
 	}
-	if _, err := freeSkippedFiles(s.dev, m); err != nil {
+	if _, err := freeSkippedFiles(s.dev, s.file, m); err != nil {
 		addErr(label, fmt.Errorf("page or hibernation file kept in the image: %w", err))
 	}
 	s.m = m

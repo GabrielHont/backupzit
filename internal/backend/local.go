@@ -10,6 +10,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/max-zit/backupzit/internal/hardened"
 )
 
 // Local stores the repository in a directory on a local (or mounted) filesystem.
@@ -54,7 +56,7 @@ func (l *Local) Location() string { return l.root }
 
 func (l *Local) Save(_ context.Context, name string, data []byte) error {
 	p := l.path(name)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	if err := hardened.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
 	tmp := p + ".tmp-" + randSuffix()
@@ -80,7 +82,9 @@ func (l *Local) Save(_ context.Context, name string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return nil
+	// The new name must survive a power cut too: a snapshot could otherwise
+	// be there without the packs it needs. Windows cannot sync a folder.
+	return hardened.SyncNew(p)
 }
 
 func (l *Local) Load(_ context.Context, name string) ([]byte, error) {

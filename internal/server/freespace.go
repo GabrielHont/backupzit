@@ -26,6 +26,8 @@ func FreeUnusedSpace(ctx context.Context, store *Store, agentID int64, dryRun, r
 	if len(repos) == 0 {
 		return errors.New("the agent has no backups on storage the console can reach")
 	}
+	// One storage that does not answer must not keep the others full.
+	var failed []error
 	for _, x := range repos {
 		if x.Local() {
 			say(fmt.Sprintf("%s: skipped, on a disk of the agent's computer", x.URL))
@@ -33,7 +35,8 @@ func FreeUnusedSpace(ctx context.Context, store *Store, agentID int64, dryRun, r
 		}
 		t, err := store.GetTarget(ctx, x.TargetID)
 		if err != nil {
-			return fmt.Errorf("%s: storage target: %w", x.URL, err)
+			failed = append(failed, fmt.Errorf("%s: storage target: %w", x.URL, err))
+			continue
 		}
 		if t.SFTPKey != "" {
 			say(fmt.Sprintf("%s: skipped, SSH key sign-in", x.URL))
@@ -47,15 +50,16 @@ func FreeUnusedSpace(ctx context.Context, store *Store, agentID int64, dryRun, r
 			AzureKey: t.AzureKey, AzureSAS: t.AzureSAS,
 		})
 		if err != nil {
-			return fmt.Errorf("%s: %w", x.URL, err)
+			failed = append(failed, fmt.Errorf("%s: %w", x.URL, err))
+			continue
 		}
 		err = freeRepo(ctx, be, t.RecoveryKey, x.URL, dryRun, repack, say)
 		be.Close()
 		if err != nil {
-			return err
+			failed = append(failed, err)
 		}
 	}
-	return nil
+	return errors.Join(failed...)
 }
 
 func freeRepo(ctx context.Context, be backend.Backend, key, url string, dryRun, repack bool, say func(string)) error {
@@ -63,6 +67,7 @@ func freeRepo(ctx context.Context, be backend.Backend, key, url string, dryRun, 
 	if err != nil {
 		return fmt.Errorf("%s: %w", url, err)
 	}
+	defer r.Close() // after Unlock, which waits for the uploads of a rewrite that failed
 	// Counting only reads; deleting must be alone with the repository.
 	lock, err := r.Lock(ctx, !dryRun, 2*time.Minute)
 	if err != nil {

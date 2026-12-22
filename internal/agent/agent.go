@@ -224,6 +224,8 @@ type Agent struct {
 	// inventoryAt is when the disk inventory was last sent.
 	inventoryAt time.Time
 	wg          sync.WaitGroup
+	// cleaned is when each repository was last searched for unused data.
+	cleaned map[string]time.Time
 
 	localOnce sync.Once
 	ls        *localState
@@ -502,6 +504,22 @@ func (a *Agent) execute(ctx context.Context, run api.Run) {
 	}
 }
 
+// initMu serializes creating repositories in this agent.
+var initMu sync.Mutex
+
+// beforeBackup makes the data of packs the storage lost be stored again. It
+// needs the repository's lock.
+func (a *Agent) beforeBackup(ctx context.Context, r *repo.Repository, run api.Run) error {
+	n, err := r.ForgetMissingPacks(ctx)
+	if err != nil {
+		return fmt.Errorf("list the stored data: %w", err)
+	}
+	if n > 0 {
+		a.log.Warn("data packs missing from the storage; their data is stored again", "run", run.ID, "packs", n)
+	}
+	return nil
+}
+
 func (a *Agent) openRepo(ctx context.Context, rs api.Repository, create bool) (*repo.Repository, func(), error) {
 	opts := backend.Options{SFTPPassword: rs.SFTPPassword, SFTPHostKey: rs.SFTPHostKey,
 		S3AccessKey: rs.S3AccessKey, S3SecretKey: rs.S3SecretKey, S3Region: rs.S3Region, S3LockDays: rs.S3LockDays,
@@ -528,7 +546,13 @@ func (a *Agent) openRepo(ctx context.Context, rs api.Repository, create bool) (*
 	be = backend.Throttle(be)
 	r, err := repo.Open(ctx, be, repo.Password(rs.Password))
 	if errors.Is(err, repo.ErrNotInitialized) && create {
-		r, err = repo.Init(ctx, be, repo.Password(rs.Password))
+		// Two first backups at once must not each make a repository, with
+		// its own key, in the same place.
+		initMu.Lock()
+		if r, err = repo.Open(ctx, be, repo.Password(rs.Password)); errors.Is(err, repo.ErrNotInitialized) {
+			r, err = repo.Init(ctx, be, repo.Password(rs.Password))
+		}
+		initMu.Unlock()
 	}
 	if err != nil {
 		_ = be.Close()
@@ -594,6 +618,9 @@ func (a *Agent) backupPaths(ctx context.Context, run api.Run, paths []string, us
 		return failed(err)
 	}
 	defer lock.Unlock()
+	if err := a.beforeBackup(ctx, r, run); err != nil {
+		return failed(err)
+	}
 	sn, err := archiver.Run(ctx, r, archiver.Options{
 		Paths:    paths,
 		Excludes: run.Excludes,

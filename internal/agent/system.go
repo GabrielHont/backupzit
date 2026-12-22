@@ -30,6 +30,9 @@ func (a *Agent) systemBackup(ctx context.Context, run api.Run) api.RunResult {
 		return failed(err)
 	}
 	defer lock.Unlock()
+	if err := a.beforeBackup(ctx, r, run); err != nil {
+		return failed(err)
+	}
 	sn, err := sysbackup.Backup(ctx, r, sysbackup.BackupOptions{
 		Excludes: run.Excludes, Version: a.version,
 		Tags:     []string{fmt.Sprintf("run:%d", run.ID), jobTag(run.JobID)},

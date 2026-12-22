@@ -91,6 +91,27 @@ func ApplyPolicy(sns []*Snapshot, p RetentionPolicy, loc *time.Location) (keep, 
 	return keep, remove
 }
 
+// keepComplete moves the newest backup without read errors back among those
+// kept when the policy would leave only backups with errors (Unirea fork):
+// a disk that starts to fail must not push out the last good copy.
+func keepComplete(keep, remove []*Snapshot) ([]*Snapshot, []*Snapshot) {
+	for _, sn := range keep {
+		if len(sn.Stats.Errors) == 0 {
+			return keep, remove
+		}
+	}
+	best := -1
+	for i, sn := range remove {
+		if len(sn.Stats.Errors) == 0 && (best < 0 || sn.Time.After(remove[best].Time)) {
+			best = i
+		}
+	}
+	if best < 0 {
+		return keep, remove
+	}
+	return append(keep, remove[best]), append(append([]*Snapshot(nil), remove[:best]...), remove[best+1:]...)
+}
+
 // RemoveSnapshot deletes a snapshot. Its data is freed by Prune.
 func (r *Repository) RemoveSnapshot(ctx context.Context, id ID) error {
 	return r.be.Remove(ctx, "snapshots/"+id.String())
@@ -110,6 +131,7 @@ func RetentionRemove(sns []*Snapshot, p RetentionPolicy) []*Snapshot {
 		}
 	}
 	keep, remove := ApplyPolicy(fulls, p, time.Local)
+	keep, remove = keepComplete(keep, remove)
 	if len(logs) == 0 {
 		return remove
 	}

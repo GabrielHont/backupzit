@@ -58,7 +58,7 @@ func OpenStore(root string, lockDays int) (*Store, error) {
 	if lockDays < 1 {
 		return nil, errors.New("immutability period must be at least 1 day")
 	}
-	if err := os.MkdirAll(filepath.Join(root, metaDir), 0o700); err != nil {
+	if err := MkdirAll(filepath.Join(root, metaDir), 0o700); err != nil {
 		return nil, err
 	}
 	s := &Store{root: root, lockDays: lockDays, now: time.Now, logPath: filepath.Join(root, metaDir, "deleted.log")}
@@ -130,7 +130,7 @@ func (s *Store) Save(name string, r io.Reader) error {
 		return ErrInvalidName
 	}
 	p := s.path(name)
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+	if err := MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(p), ".tmp-*")
@@ -175,6 +175,10 @@ func (s *Store) Save(name string, r io.Reader) error {
 		return nil
 	}
 	if err := os.Rename(tmp, p); err != nil {
+		return err
+	}
+	// The new name must survive a power cut too.
+	if err := SyncNew(p); err != nil {
 		return err
 	}
 	if lock {

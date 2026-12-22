@@ -169,14 +169,16 @@ func (s *S3) Save(ctx context.Context, name string, data []byte) error {
 	}
 	// Packs are ~16-24 MiB: a single PUT (up to 5 GiB) keeps uploads atomic
 	// and avoids multipart bookkeeping.
-	opts := minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true}
+	opts := minio.PutObjectOptions{ContentType: "application/octet-stream", DisableMultipart: true,
+		// The storage refuses an object that changed on the way (Unirea fork:
+		// a damaged pack was found on the storage of a firm).
+		SendContentMd5: true}
 	if s.lockDays > 0 && !strings.HasPrefix(name, "locks/") {
 		// One extra day keeps the object locked for the full period after
 		// a long backup that reuses it (see KeepLocked).
 		until := time.Now().Add(time.Duration(s.lockDays+1) * 24 * time.Hour).UTC()
 		opts.Mode = minio.Compliance
 		opts.RetainUntilDate = until
-		opts.SendContentMd5 = true // required for PUTs with Object Lock
 	}
 	if _, err := s.client.PutObject(ctx, s.bucket, s.key(name), bytes.NewReader(data), int64(len(data)), opts); err != nil {
 		return fmt.Errorf("s3 put %s: %w", name, withClockHint(err))

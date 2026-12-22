@@ -40,6 +40,9 @@ func (a *Agent) imageBackup(ctx context.Context, run api.Run) api.RunResult {
 		return failed(err)
 	}
 	defer lock.Unlock()
+	if err := a.beforeBackup(ctx, r, run); err != nil {
+		return failed(err)
+	}
 	var lastLog time.Time
 	sn, err := imaging.Backup(ctx, r, imaging.BackupOptions{
 		Disk:       run.ImageDisk,

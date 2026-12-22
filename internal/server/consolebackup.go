@@ -258,6 +258,10 @@ func (s *Server) backupConsole(ctx context.Context, cfg *ConsoleBackupSettings) 
 	if err != nil {
 		return err
 	}
+	if _, err := r.ForgetMissingPacks(ctx); err != nil {
+		_ = lock.Unlock()
+		return fmt.Errorf("list the stored data: %w", err)
+	}
 	sn, err := archiver.Run(ctx, r, archiver.Options{Paths: []string{stage}, Hostname: "backupzit-console", Version: s.Version, Tags: []string{consoleTag}})
 	_ = lock.Unlock()
 	if err != nil {

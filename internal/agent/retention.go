@@ -26,58 +26,109 @@ func hasTag(sn *repo.Snapshot, tag string) bool {
 	return false
 }
 
-// applyRetention removes snapshots of the run's job that the policy no
-// longer keeps and frees their data. It returns the removed snapshot IDs
-// and a summary for the run message. Failures here do not fail the
-// backup that just succeeded; they are reported as text.
-func (a *Agent) applyRetention(ctx context.Context, r *repo.Repository, run api.Run) ([]string, string) {
-	if run.Retention == nil || run.Retention.Empty() || run.JobID == 0 {
-		return nil, ""
-	}
-	sns, err := r.ListSnapshots(ctx)
-	if err != nil {
-		return nil, "retention skipped: " + err.Error()
-	}
-	var mine []*repo.Snapshot
-	for _, sn := range sns {
-		if hasTag(sn, jobTag(run.JobID)) {
-			mine = append(mine, sn)
-		}
-	}
-	remove := retentionRemove(mine, *run.Retention)
-	// Never remove a backup a VM currently runs from (instant recovery).
-	keep := map[string]bool{}
-	for _, id := range run.KeepSnapshots {
-		keep[id] = true
-	}
-	var filtered []*repo.Snapshot
-	for _, sn := range remove {
-		if !keep[sn.ID.String()] {
-			filtered = append(filtered, sn)
-		}
-	}
-	remove = filtered
-	if len(remove) == 0 {
-		return nil, ""
-	}
+// maxRepackBytes bounds how much data one run rewrites to free the unused
+// parts of packs: it is downloaded and uploaded again over the firm's line.
+const maxRepackBytes = 20 << 30
 
-	lock, err := r.Lock(ctx, true, lockWait)
+// cleanEvery is how often a repository is searched for data no backup uses
+// when retention has nothing to remove (Unirea fork): what stopped backups
+// left behind used to stay until the first old backup expired.
+const cleanEvery = 24 * time.Hour
+
+// cleanDue reports whether a search is due for the repository at url.
+func (a *Agent) cleanDue(url string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return time.Since(a.cleaned[url]) >= cleanEvery
+}
+
+func (a *Agent) cleanDone(url string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cleaned == nil {
+		a.cleaned = map[string]time.Time{}
+	}
+	a.cleaned[url] = time.Now()
+}
+
+// applyRetention removes snapshots of the run's job that the policy no
+// longer keeps and frees the data no backup uses. It returns the removed
+// snapshot IDs, a summary for the run message and problems with stored data
+// the firm must hear about. Failures here do not fail the backup that just
+// succeeded; they are reported as text.
+func (a *Agent) applyRetention(ctx context.Context, r *repo.Repository, run api.Run) (forgotten []string, msg string, damage []string) {
+	var remove []*repo.Snapshot
+	if run.Retention != nil && !run.Retention.Empty() && run.JobID != 0 {
+		sns, err := r.ListSnapshots(ctx)
+		if err != nil {
+			return nil, "retention skipped: " + err.Error(), nil
+		}
+		var mine []*repo.Snapshot
+		for _, sn := range sns {
+			if hasTag(sn, jobTag(run.JobID)) {
+				mine = append(mine, sn)
+			}
+		}
+		// Never remove a backup a VM currently runs from (instant recovery).
+		keep := map[string]bool{}
+		for _, id := range run.KeepSnapshots {
+			keep[id] = true
+		}
+		for _, sn := range retentionRemove(mine, *run.Retention) {
+			if !keep[sn.ID.String()] {
+				remove = append(remove, sn)
+			}
+		}
+	}
+	if len(remove) == 0 && !a.cleanDue(run.Repository.URL) {
+		return nil, "", nil
+	}
+	wait := lockWait
+	if len(remove) == 0 {
+		wait = time.Minute // not urgent: tomorrow's backup tries again
+	}
+	lock, err := r.Lock(ctx, true, wait)
 	if err != nil {
-		return nil, "retention skipped: " + err.Error()
+		if len(remove) == 0 {
+			a.log.Info("search for unused data put off", "run", run.ID, "err", err)
+			return nil, "", nil
+		}
+		return nil, "retention skipped: " + err.Error(), nil
 	}
 	defer lock.Unlock()
-	var forgotten []string
 	for _, sn := range remove {
 		if err := r.RemoveSnapshot(ctx, sn.ID); err != nil {
-			return forgotten, "retention stopped: " + err.Error()
+			return forgotten, "retention stopped: " + err.Error(), nil
 		}
 		forgotten = append(forgotten, sn.ID.String())
 	}
-	st, err := r.Prune(ctx, repo.PruneOptions{Progress: func(m string) { a.log.Info("prune", "run", run.ID, "msg", m) }})
+	st, err := r.Prune(ctx, repo.PruneOptions{MaxRepackBytes: maxRepackBytes,
+		Progress: func(m string) { a.log.Info("prune", "run", run.ID, "msg", m) }})
+	removed := count(len(forgotten), "old backup", "old backups")
 	if err != nil {
-		return forgotten, fmt.Sprintf("removed %s; freeing space failed: %v", count(len(forgotten), "old backup", "old backups"), err)
+		if len(forgotten) == 0 {
+			return nil, "", []string{fmt.Sprintf("freeing unused space failed: %v", err)}
+		}
+		return forgotten, "removed " + removed, []string{fmt.Sprintf("freeing space failed: %v", err)}
 	}
-	return forgotten, fmt.Sprintf("removed %s, freed %s", count(len(forgotten), "old backup", "old backups"), humanSize(st.BytesFreed))
+	if st.Unread == 0 {
+		a.cleanDone(run.Repository.URL)
+	}
+	if st.PacksMissing > 0 {
+		damage = append(damage, fmt.Sprintf("%s missing from the backup storage: older backups may not restore completely",
+			count(st.PacksMissing, "data pack is", "data packs are")))
+	}
+	if n := len(st.Damaged); n > 0 {
+		damage = append(damage, fmt.Sprintf("%s on the backup storage damaged: older backups may not restore completely; the damaged data is stored again by the next backup that still has it",
+			count(n, "data pack is", "data packs are")))
+	}
+	switch {
+	case len(forgotten) > 0:
+		msg = fmt.Sprintf("removed %s, freed %s", removed, humanSize(st.BytesFreed))
+	case st.BytesFreed > 0:
+		msg = "freed " + humanSize(st.BytesFreed) + " no backup used"
+	}
+	return forgotten, msg, damage
 }
 
 func humanSize(b uint64) string {
@@ -104,8 +155,12 @@ func (a *Agent) withRetention(ctx context.Context, r *repo.Repository, run api.R
 		res.Status = api.StatusWarning
 		res.Message = strings.TrimSpace(res.Message + " Could not extend immutability of reused data: " + err.Error())
 	}
-	forgotten, msg := a.applyRetention(ctx, r, run)
+	forgotten, msg, damage := a.applyRetention(ctx, r, run)
 	res.Forgotten = forgotten
+	if len(damage) > 0 {
+		res.Status = api.StatusWarning
+		res.Errors = append(res.Errors, damage...)
+	}
 	if msg != "" {
 		if res.Message != "" {
 			res.Message += ". "

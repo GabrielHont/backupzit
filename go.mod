@@ -113,3 +113,5 @@ require (
 	gopkg.in/ini.v1 v1.67.3 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
+
+replace www.velocidex.com/golang/go-ntfs => ./third_party/go-ntfs

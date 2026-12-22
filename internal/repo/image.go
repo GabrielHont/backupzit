@@ -102,6 +102,10 @@ func (r *Repository) LoadBlockMap(ctx context.Context, p *PartitionImage) ([]ID,
 // each is in the index, and each pack holding them exists and is long enough
 // for them (Unirea fork: checked before a disk restore writes anything).
 func (r *Repository) CheckStored(ctx context.Context, t BlobType, ids []ID) error {
+	// Where a pack is gone or cut short, the copy another one has is used.
+	if _, err := r.ForgetMissingPacks(ctx); err != nil {
+		return err
+	}
 	ends := map[ID]int64{}
 	for _, id := range ids {
 		if id.IsNull() {

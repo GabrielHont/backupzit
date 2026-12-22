@@ -88,6 +88,16 @@ type Repository struct {
 	lastReserve uint64
 	// upErr is the first failed upload; every later write returns it.
 	upErr error
+	// loadedIndex names the index files r.idx was built from, so taking a
+	// lock can tell whether somebody else changed them since.
+	loadedIndex map[string]struct{}
+	// lockLost: a lock this repository held was not refreshed in time, so
+	// another client may have deleted data it relies on.
+	// sent holds the names of the packs and index files written since the last
+	// prune of this session began.
+	sent     sync.Map
+	lockLost bool
+	locks    map[*Lock]struct{} // held now
 	// closed: Close was called; no more uploads start.
 	closed bool
 	// stopUploads cancels the background uploads (Close).
@@ -237,6 +247,7 @@ func newRepository(be backend.Backend, cfg Config, polStr string, key []byte) (*
 		pending:   map[BlobHandle]struct{}{},
 		inflight:  map[uint64]struct{}{},
 		reserving: map[uint64]struct{}{},
+		locks:     map[*Lock]struct{}{},
 	}
 	r.changed = sync.NewCond(&r.mu)
 	r.uploadsDone, r.stopUploads = context.WithCancel(context.Background())
@@ -302,6 +313,36 @@ func (r *Repository) loadIndex(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list index: %w", err)
 	}
+	return r.loadIndexFiles(ctx, names)
+}
+
+// refreshIndex loads the index again when its files changed since it was
+// loaded. Lock calls it: a repository is opened before it waits for its lock,
+// and meanwhile a prune can have deleted packs (a backup would then count
+// their blobs as stored, and could never be restored) or a backup can have
+// added some (a prune would then take them for garbage). Unirea fork, 22
+// December 2026.
+func (r *Repository) refreshIndex(ctx context.Context) error {
+	names, err := r.be.List(ctx, "index")
+	if err != nil {
+		return fmt.Errorf("list index: %w", err)
+	}
+	r.mu.Lock()
+	same := len(names) == len(r.loadedIndex)
+	for _, n := range names {
+		_, ok := r.loadedIndex[n]
+		same = same && ok
+	}
+	r.mu.Unlock()
+	if same {
+		return nil
+	}
+	return r.loadIndexFiles(ctx, names)
+}
+
+// loadIndexFiles replaces the index in memory with the named index files.
+func (r *Repository) loadIndexFiles(ctx context.Context, names []string) error {
+	idx := newIndex()
 	// Index files are loaded several at a time: a repository with a few
 	// hundred GB has close to a thousand of them, and one request after
 	// another took minutes over the network, so the first browse of a copy
@@ -359,9 +400,19 @@ func (r *Repository) loadIndex(ctx context.Context) error {
 			return slots[i].err
 		}
 		for _, p := range slots[i].f.Packs {
-			r.idx.addPack(p.ID, p.Blobs)
+			idx.addPack(p.ID, p.Blobs)
 		}
 		slots[i].f = indexFile{} // what is added is not kept twice
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, p := range r.unindexed { // uploaded by this session, not written yet
+		idx.addPack(p.ID, p.Blobs)
+	}
+	r.idx.replace(idx)
+	r.loadedIndex = make(map[string]struct{}, len(names))
+	for _, n := range names {
+		r.loadedIndex[n] = struct{}{}
 	}
 	return nil
 }
@@ -521,6 +572,7 @@ func (r *Repository) uploadPack(ctx context.Context, seq uint64, packID ID, data
 		}
 		return
 	}
+	r.sent.Store(packName(packID), true)
 	r.idx.addPack(packID, blobs)
 	for _, b := range blobs {
 		delete(r.pending, BlobHandle{Type: b.Type, ID: b.ID})
@@ -533,9 +585,14 @@ func (r *Repository) writeIndexLocked(ctx context.Context) error {
 	if len(r.unindexed) == 0 {
 		return nil
 	}
-	if _, err := r.saveIndexFile(ctx, r.unindexed); err != nil {
+	name, err := r.saveIndexFile(ctx, r.unindexed)
+	if err != nil {
 		return err
 	}
+	if r.loadedIndex == nil {
+		r.loadedIndex = map[string]struct{}{}
+	}
+	r.loadedIndex[name] = struct{}{}
 	r.unindexed = nil
 	return nil
 }
@@ -567,15 +624,129 @@ func (r *Repository) Flush(ctx context.Context) error {
 
 // LoadBlob reads, decompresses and verifies a blob.
 func (r *Repository) LoadBlob(ctx context.Context, t BlobType, id ID) ([]byte, error) {
-	loc, ok := r.idx.Lookup(BlobHandle{Type: t, ID: id})
+	h := BlobHandle{Type: t, ID: id}
+	loc, ok := r.idx.Lookup(h)
 	if !ok {
 		return nil, fmt.Errorf("%s blob %s not found in index", t, id.Short())
 	}
+	b, err := r.loadAt(ctx, h, loc)
+	if err == nil || ctx.Err() != nil {
+		return b, err
+	}
+	if errors.Is(err, backend.ErrNotFound) {
+		// A prune moved the blob after this session loaded the index (the
+		// console keeps repositories open without a lock).
+		if r.refreshIndex(ctx) == nil {
+			if l, ok := r.idx.Lookup(h); ok && l != loc {
+				if b, err := r.loadAt(ctx, h, l); err == nil {
+					return b, nil
+				}
+			}
+		}
+	}
+	// The pack is lost or damaged: another one may have the same data.
+	for _, l := range r.idx.copies(h) {
+		if b, err := r.loadAt(ctx, h, l); err == nil {
+			return b, nil
+		}
+	}
+	return nil, err
+}
+
+func (r *Repository) loadAt(ctx context.Context, h BlobHandle, loc Location) ([]byte, error) {
 	stored, err := r.be.LoadRange(ctx, packName(loc.Pack), int64(loc.Offset), int(loc.Length))
 	if err != nil {
 		return nil, err
 	}
-	return r.decodeBlob(id, t, stored, loc.Raw)
+	return r.decodeBlob(h.ID, h.Type, stored, loc.Raw)
+}
+
+// packSizes returns the packs on the storage with their sizes (-1: unknown),
+// once it is sure that the packs the index lists and the storage does not are
+// really gone: a listing cut short must not make good data count as lost.
+func (r *Repository) packSizes(ctx context.Context) (map[ID]int64, error) {
+	sizes, err := backend.ListSizes(ctx, r.be, "data")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[ID]int64, len(sizes))
+	for n, size := range sizes {
+		if id, err := ParseID(n[strings.LastIndex(n, "/")+1:]); err == nil {
+			out[id] = size
+		}
+	}
+	for p := range r.idx.Packs() {
+		if _, ok := out[p]; ok {
+			continue
+		}
+		_, err := r.be.Size(ctx, packName(p))
+		if err == nil {
+			return nil, errors.New("the storage listed only a part of the data packs")
+		}
+		if !errors.Is(err, backend.ErrNotFound) {
+			return nil, fmt.Errorf("look for pack %s: %w", p.Short(), err)
+		}
+	}
+	return out, nil
+}
+
+// askSizes fills in the unknown sizes of the packs the index lists, several
+// at a time.
+func (r *Repository) askSizes(ctx context.Context, sizes map[ID]int64) error {
+	var unknown []ID
+	for p := range r.idx.Packs() {
+		if size, ok := sizes[p]; ok && size < 0 {
+			unknown = append(unknown, p)
+		}
+	}
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		first error
+		next  int
+	)
+	for range min(8, len(unknown)) {
+		wg.Go(func() {
+			for {
+				mu.Lock()
+				if first != nil || next == len(unknown) {
+					mu.Unlock()
+					return
+				}
+				p := unknown[next]
+				next++
+				mu.Unlock()
+				size, err := r.be.Size(ctx, packName(p))
+				mu.Lock()
+				if err == nil {
+					sizes[p] = size
+				} else if first == nil {
+					first = fmt.Errorf("size of pack %s: %w", p.Short(), err)
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return first
+}
+
+// ForgetMissingPacks takes the data that is listed in the index but not on
+// the storage (packs lost or cut short) out of the index in memory, so a
+// backup stores it again instead of counting it as already there. Call it,
+// under a lock, before a backup. It returns how many packs were affected.
+func (r *Repository) ForgetMissingPacks(ctx context.Context) (int, error) {
+	sizes, err := r.packSizes(ctx)
+	if err != nil {
+		return 0, err
+	}
+	if err := r.askSizes(ctx, sizes); err != nil {
+		return 0, err
+	}
+	return r.idx.forget(func(p ID, _ BlobType, end int64) bool {
+		size, ok := sizes[p]
+		return !ok || size >= 0 && end > size
+	}), nil
 }
 
 func (r *Repository) decodeBlob(id ID, t BlobType, stored []byte, raw uint32) ([]byte, error) {
@@ -697,6 +868,9 @@ func (r *Repository) saveJSONFile(ctx context.Context, dir string, v any) (ID, e
 
 // SaveSnapshot stores a snapshot. Call Flush first.
 func (r *Repository) SaveSnapshot(ctx context.Context, sn *Snapshot) (ID, error) {
+	if err := r.lockErr(); err != nil {
+		return ID{}, err
+	}
 	id, err := r.saveJSONFile(ctx, "snapshots", sn)
 	if err == nil {
 		sn.ID = id
@@ -849,6 +1023,7 @@ func (r *Repository) saveIndexFile(ctx context.Context, packs []indexPack) (stri
 	if err := r.be.Save(ctx, name, sealed); err != nil {
 		return "", fmt.Errorf("save index: %w", err)
 	}
+	r.sent.Store(name, true)
 	return name, nil
 }
 
