@@ -5,7 +5,6 @@ package imaging
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 
 	"golang.org/x/sys/windows"
@@ -25,10 +24,11 @@ var skippedFiles = []string{"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
 
 // freeSkippedFiles marks the clusters of skippedFiles and of the shadow copy
 // storage on the snapshot device dev, open as vol, as free in m and returns
-// how many bytes that leaves out.
-func freeSkippedFiles(dev string, vol io.ReaderAt, m *clusterMap) (uint64, error) {
+// how many bytes that leaves out. A file that cannot be left out safely stays
+// in the image, which only makes the copy larger: nobody is warned about it
+// (the owner's decision, 23 December 2026: these files are to be ignored).
+func freeSkippedFiles(dev string, vol io.ReaderAt, m *clusterMap) uint64 {
 	var total uint64
-	var errs []error
 	table, tableErr := openFileTable(vol)
 	for _, name := range skippedFiles {
 		var head uint64
@@ -36,15 +36,10 @@ func freeSkippedFiles(dev string, vol io.ReaderAt, m *clusterMap) (uint64, error
 			head = hiberHead
 		}
 		n, err := freeFile(dev+`\`+name, m, head)
-		if refused(err) && tableErr == nil {
-			// Windows will not open it: find it in the file table.
-			n, err = table.free(name, m, head)
-			if err != nil {
-				err = nil // it stays in the image, see keptQuietly
-			}
-		}
-		if err != nil && !keptQuietly(err) {
-			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+		if err != nil && tableErr == nil {
+			// Windows will not open it ("Access is denied", on some machines
+			// even to SYSTEM): find it in the file table.
+			n, _ = table.free(name, m, head)
 		}
 		total += n
 	}
@@ -53,21 +48,7 @@ func freeSkippedFiles(dev string, vol io.ReaderAt, m *clusterMap) (uint64, error
 			total += n
 		}
 	}
-	return total, errors.Join(errs...)
-}
-
-// refused tells that Windows does not let the file be opened.
-func refused(err error) bool {
-	return errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_SHARING_VIOLATION)
-}
-
-// keptQuietly tells the errors that are no problem for the copy: the file is
-// missing, or Windows does not let it be opened on the snapshot (on some
-// machines hiberfil.sys answers "Access is denied" even to SYSTEM). The file
-// then stays in the image as it is, which only makes the copy a bit larger,
-// so the copy is not marked with a warning for it.
-func keptQuietly(err error) bool {
-	return errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) || refused(err)
+	return total
 }
 
 func freeFile(path string, m *clusterMap, head uint64) (uint64, error) {

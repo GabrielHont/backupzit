@@ -14,7 +14,7 @@ func TestReadAgainInTime(t *testing.T) {
 	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	for _, every := range []int{1, 7, 10, 40} {
 		for f := range 50 {
-			p := fmt.Sprintf(`C:\\date\\conturi%d.dat`, f)
+			p := fmt.Sprintf(`C:\\date\\conturi%d.xls`, f)
 			last, prev, reads, runs := start, start, 0, 0
 			for now := start.AddDate(0, 0, every); now.Before(start.AddDate(1, 0, 0)); now = now.AddDate(0, 0, every) {
 				a := &Archiver{opts: Options{Parent: &repo.Snapshot{Time: prev}}}

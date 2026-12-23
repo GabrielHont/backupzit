@@ -414,9 +414,7 @@ func openVolume(guidPath, fs, label string, snaps *vss.Set, addErr func(string, 
 		addErr(label, fmt.Errorf("cluster bitmap unavailable, imaging all blocks: %w", err))
 		return v
 	}
-	if _, err := freeSkippedFiles(dev, v.file, m); err != nil {
-		addErr(label, fmt.Errorf("page or hibernation file kept in the image: %w", err))
-	}
+	freeSkippedFiles(dev, v.file, m)
 	v.m = m
 	return v
 }
@@ -521,9 +519,7 @@ func openPartition(p Partition, snaps *vss.Set, addErr func(string, error)) *par
 		addErr(label, fmt.Errorf("cluster bitmap unavailable, imaging all blocks: %w", err))
 		return s
 	}
-	if _, err := freeSkippedFiles(s.dev, s.file, m); err != nil {
-		addErr(label, fmt.Errorf("page or hibernation file kept in the image: %w", err))
-	}
+	freeSkippedFiles(s.dev, s.file, m)
 	s.m = m
 	s.used, s.skipped = m.usedBlocks(p.Length, BlockSize)
 	return s

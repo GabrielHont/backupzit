@@ -12,14 +12,18 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/max-zit/backupzit/internal/api"
+	"github.com/max-zit/backupzit/internal/repo"
 	"github.com/max-zit/backupzit/internal/vmfs"
 )
 
 // cachedVMDisk keeps the volumes and opened file systems of a guest disk.
 type cachedVMDisk struct {
+	repo  *repo.Repository // the disk is read through it
+	mu    sync.Mutex       // guards fss
 	vols  []vmfs.Volume
 	fss   map[string]vmfs.FS
 	disk  string
@@ -35,6 +39,19 @@ func (s *Server) vmDisk(ctx context.Context, run Run, vmid int, disk string) (*c
 	if run.TargetID == nil {
 		return nil, errors.New("storage target was deleted")
 	}
+	t, err := s.store.GetTarget(ctx, *run.TargetID)
+	if err != nil {
+		return nil, errors.New("storage target was deleted")
+	}
+	if t.SFTPKey != "" {
+		return nil, errors.New("browsing storage that uses SSH key authentication is not supported yet")
+	}
+	// Asked for every time, so that it stays open while this request reads
+	// (Unirea fork); a disk opened through one closed since is opened again.
+	r, err := s.cache.repo(ctx, t, run.RepoURL)
+	if err != nil {
+		return nil, err
+	}
 	key := fmt.Sprintf("%s/%d/%s", run.SnapshotID, vmid, disk)
 	s.cache.mu.Lock()
 	if s.cache.vm == nil {
@@ -45,23 +62,12 @@ func (s *Server) vmDisk(ctx context.Context, run Run, vmid int, disk string) (*c
 			delete(s.cache.vm, k)
 		}
 	}
-	if c, ok := s.cache.vm[key]; ok {
+	if c, ok := s.cache.vm[key]; ok && c.repo == r {
 		c.used = time.Now()
 		s.cache.mu.Unlock()
 		return c, nil
 	}
 	s.cache.mu.Unlock()
-	t, err := s.store.GetTarget(ctx, *run.TargetID)
-	if err != nil {
-		return nil, errors.New("storage target was deleted")
-	}
-	if t.SFTPKey != "" {
-		return nil, errors.New("browsing storage that uses SSH key authentication is not supported yet")
-	}
-	r, err := s.cache.repo(ctx, t, run.RepoURL)
-	if err != nil {
-		return nil, err
-	}
 	bg := context.WithoutCancel(ctx)
 	sn, err := r.LoadSnapshot(bg, run.SnapshotID)
 	if err != nil {
@@ -75,7 +81,7 @@ func (s *Server) vmDisk(ctx context.Context, run Run, vmid int, disk string) (*c
 	if err != nil {
 		return nil, err
 	}
-	c := &cachedVMDisk{vols: vols, fss: map[string]vmfs.FS{}, disk: d.Key, disks: vmfs.GuestDisks(sn, vmid), used: time.Now()}
+	c := &cachedVMDisk{repo: r, vols: vols, fss: map[string]vmfs.FS{}, disk: d.Key, disks: vmfs.GuestDisks(sn, vmid), used: time.Now()}
 	s.cache.mu.Lock()
 	s.cache.vm[key] = c
 	s.cache.mu.Unlock()
@@ -87,6 +93,8 @@ func (c *cachedVMDisk) fs(volID string) (vmfs.Volume, vmfs.FS, error) {
 	if err != nil {
 		return v, nil, err
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if f, ok := c.fss[v.ID]; ok {
 		return v, f, nil
 	}
@@ -226,7 +234,9 @@ func (s *Server) handleVMDownload(w http.ResponseWriter, r *http.Request, user s
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(vmfs.Base(sel[0])))
 			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-			_, _ = io.Copy(w, rd)
+			if n, err := io.Copy(w, rd); err != nil || n != size {
+				panic(http.ErrAbortHandler) // the browser must not take it for the whole file
+			}
 			return
 		}
 	}
@@ -234,7 +244,10 @@ func (s *Server) handleVMDownload(w http.ResponseWriter, r *http.Request, user s
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", "attachment; filename="+strconv.Quote(name))
 	zw := zip.NewWriter(w)
-	defer zw.Close()
+	// What could not be read is listed in the archive; one cut short is
+	// broken off, never closed as if it were whole (Unirea fork).
+	var unreadable []string
+	missed := func(p string, err error) { unreadable = append(unreadable, p+": "+err.Error()) }
 	base := p.dir
 	var add func(e vmfs.Entry) error
 	add = func(e vmfs.Entry) error {
@@ -248,6 +261,7 @@ func (s *Server) handleVMDownload(w http.ResponseWriter, r *http.Request, user s
 		if e.IsDir {
 			children, err := f.List(e.Path)
 			if err != nil {
+				missed(e.Path, err)
 				return nil
 			}
 			if len(children) == 0 {
@@ -260,26 +274,40 @@ func (s *Server) handleVMDownload(w http.ResponseWriter, r *http.Request, user s
 			}
 			return nil
 		}
-		rd, _, err := f.ReadFile(e.Path)
+		rd, size, err := f.ReadFile(e.Path)
 		if err != nil {
+			missed(e.Path, err)
 			return nil
 		}
 		zf, err := zw.CreateHeader(&zip.FileHeader{Name: path.Clean(rel), Method: zip.Deflate, Modified: e.ModTime})
 		if err != nil {
 			return err
 		}
-		_, err = io.Copy(zf, rd)
+		n, err := io.Copy(zf, rd)
+		if err == nil && n != size {
+			err = fmt.Errorf("%s: %d of %d bytes", e.Path, n, size)
+		}
 		return err
 	}
 	for _, sp := range sel {
 		e, err := f.Stat(sp)
 		if err != nil {
+			missed(sp, err)
 			continue
 		}
 		e.Path = vmfs.Clean(sp)
-		if add(e) != nil {
-			return
+		if err := add(e); err != nil {
+			s.log.Warn("VM file download broken off", "run", p.run.ID, "err", err)
+			panic(http.ErrAbortHandler)
 		}
+	}
+	if len(unreadable) > 0 {
+		if zf, err := zw.Create("UNREADABLE-FILES.txt"); err == nil {
+			_, _ = io.WriteString(zf, strings.Join(unreadable, "\r\n")+"\r\n")
+		}
+	}
+	if err := zw.Close(); err != nil {
+		panic(http.ErrAbortHandler)
 	}
 }
 

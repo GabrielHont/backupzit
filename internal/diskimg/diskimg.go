@@ -138,11 +138,17 @@ func StoreAreas(ctx context.Context, r *repo.Repository, f io.ReaderAt, size uin
 			return img, errors.New("the earlier backup of this disk has a different size")
 		}
 		old, err := r.LoadBlockMap(ctx, &prev.Partitions[0])
-		if err != nil {
-			return img, fmt.Errorf("earlier backup: %w", err)
+		switch {
+		case ctx.Err() != nil:
+			return img, ctx.Err()
+		case err != nil:
+			// The earlier backup is damaged: read the whole disk, or every
+			// later backup would fail the same way (Unirea fork).
+			areas = []Area{{Offset: 0, Length: size}}
+		default:
+			copy(ids, old)
+			img.Head = prev.Head
 		}
-		copy(ids, old)
-		img.Head = prev.Head
 	} else {
 		p.Method = "used-blocks"
 	}
@@ -156,7 +162,16 @@ func StoreAreas(ctx context.Context, r *repo.Repository, f io.ReaderAt, size uin
 			read[b] = true
 		}
 	}
-	if img.Head.IsNull() {
+	// A block of the earlier backup whose data the storage lost (or that was
+	// found damaged) is not in the index any more: it is read again, or this
+	// backup would succeed and could not be restored (Unirea fork).
+	known := func(id repo.ID) bool { return r.Index().Has(repo.BlobHandle{Type: repo.DataBlob, ID: id}) }
+	for b, id := range ids {
+		if !id.IsNull() && !known(id) {
+			read[b] = true
+		}
+	}
+	if img.Head.IsNull() || !known(img.Head) {
 		read[0] = true
 	}
 	buf := make([]byte, maxRun)
@@ -300,4 +315,20 @@ func WriteChanges(ctx context.Context, r *repo.Repository, img, prev *repo.DiskI
 		progress(n)
 	}
 	return written, nil
+}
+
+// SectorSize tells the logical sector size of a stored virtual disk from
+// where its GPT header stands: in the second sector. A disk with 4096 byte
+// sectors written to one with 512 has no readable partition table (Unirea
+// fork). Without a GPT it is 512, as nearly every virtual disk has.
+func SectorSize(disk io.ReaderAt) int {
+	at := func(off int64) bool {
+		b := make([]byte, 8)
+		n, _ := disk.ReadAt(b, off)
+		return n == len(b) && string(b) == "EFI PART"
+	}
+	if !at(512) && at(4096) {
+		return 4096
+	}
+	return 512
 }

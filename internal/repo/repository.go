@@ -112,6 +112,9 @@ type WriteStats struct {
 	RawBytes      uint64 // uncompressed size of new blobs
 	StoredBytes   uint64 // bytes uploaded in packs (excluding headers)
 	PacksUploaded int
+	// WrongInMemory counts the times a blob came out wrong when it was read
+	// back before the upload and was made again (Unirea fork).
+	WrongInMemory int
 }
 
 // Init creates a new repository at the backend location. With Password
@@ -472,21 +475,23 @@ func (r *Repository) SaveBlob(ctx context.Context, t BlobType, data []byte) (ID,
 	enc, noCompress := r.enc, r.noCompress
 	r.mu.Unlock()
 
-	var stored []byte
-	if !noCompress {
-		stored = enc.EncodeAll(data, nil)
+	if noCompress {
+		enc = nil
 	}
-	rawLen := len(data)
-	if noCompress || len(stored) >= len(data) {
-		stored, rawLen = data, 0
-	}
-	stored = r.seal(stored)
+	stored, rawLen, wrong, err := r.encodeChecked(enc, id, t, data)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.pack.add(t, id, stored, rawLen) // copies stored
 	delete(r.reserving, res)
 	r.changed.Broadcast()
+	r.stats.WrongInMemory += wrong
+	if err != nil {
+		if r.upErr == nil {
+			r.upErr = err
+		}
+		return id, false, err
+	}
+	r.pack.add(t, id, stored, rawLen) // copies stored
 	r.stats.NewBlobs++
 	r.stats.RawBytes += uint64(len(data))
 	r.stats.StoredBytes += uint64(len(stored))
@@ -498,6 +503,44 @@ func (r *Repository) SaveBlob(ctx context.Context, t BlobType, data []byte) (ID,
 	}
 	return id, true, nil
 }
+
+// ErrMemory is data that changed in this computer's memory while it was being
+// stored (Unirea fork, 23 December 2026). On a firm's PC two blobs were
+// damaged before or right after encryption, so the storage kept, unharmed,
+// data nobody could restore, and it was found weeks later.
+var ErrMemory = errors.New("this computer changed the data while it was being stored: its memory (RAM) is probably faulty and must be tested")
+
+// encodeTries is how often a blob is compressed and encrypted again when it
+// does not read back as it was.
+const encodeTries = 3
+
+// encodeChecked compresses (unless enc is nil) and encrypts data, and reads
+// the result back: only what a restore would get back right is stored. wrong
+// counts the attempts that came out wrong.
+func (r *Repository) encodeChecked(enc *zstd.Encoder, id ID, t BlobType, data []byte) (stored []byte, rawLen, wrong int, err error) {
+	for {
+		stored, rawLen = nil, len(data)
+		if enc != nil {
+			stored = enc.EncodeAll(data, nil)
+		}
+		if enc == nil || len(stored) >= len(data) {
+			stored, rawLen = data, 0
+		}
+		stored = r.seal(stored)
+		if afterEncode != nil {
+			afterEncode(stored)
+		}
+		if _, err = r.decodeBlob(id, t, stored, uint32(rawLen)); err == nil { // #nosec G115 -- a blob is at most maxBlobRaw
+			return stored, rawLen, wrong, nil
+		}
+		if wrong++; wrong == encodeTries {
+			return nil, 0, wrong, fmt.Errorf("%w (%w)", ErrMemory, err)
+		}
+	}
+}
+
+// afterEncode lets a test damage a blob.
+var afterEncode func(stored []byte)
 
 // flushPackLocked waits (releasing the lock) for a free upload, then closes
 // the current pack and uploads it in the background. With whenFull (saves)
@@ -530,6 +573,7 @@ func (r *Repository) flushPackLocked(ctx context.Context, whenFull bool) error {
 	}
 	data, packID, blobs, err := r.pack.finish(r.seal)
 	if err != nil {
+		r.upErr = err
 		return err
 	}
 	r.pack = &packBuilder{}
@@ -556,7 +600,12 @@ func (r *Repository) uploadPack(ctx context.Context, seq uint64, packID ID, data
 	r.mu.Unlock()
 	var err error
 	if !failed {
-		err = r.be.Save(ctx, packName(packID), data)
+		// It may have waited here for minutes on a slow line.
+		if Hash(data) != packID {
+			err = ErrMemory
+		} else {
+			err = r.be.Save(ctx, packName(packID), data)
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

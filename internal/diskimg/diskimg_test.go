@@ -88,6 +88,84 @@ func TestStoreAreas(t *testing.T) {
 	check(&img1, orig1) // the first backup is unchanged
 }
 
+// The storage lost a pack: a changed-block backup must read those blocks of
+// the disk again instead of pointing at data that is gone.
+func TestStoreAreasLostBlocks(t *testing.T) {
+	ctx := context.Background()
+	be, err := backend.OpenLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := repo.Init(ctx, be)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 6 * BlockSize
+	disk := &memDisk{b: make([]byte, size)}
+	rand.New(rand.NewSource(3)).Read(disk.b)
+	img1, err := Store(ctx, r, disk, size, 0, "d", "t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	packs, err := be.List(ctx, "data")
+	if err != nil || len(packs) == 0 {
+		t.Fatal(packs, err)
+	}
+	for _, p := range packs {
+		if err := be.Remove(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := make([]repo.ID, 0, 6)
+	for b := range 6 {
+		ids = append(ids, repo.Hash(disk.b[b*BlockSize:(b+1)*BlockSize]))
+	}
+	if n, err := r.ForgetMissingPacks(ctx); err != nil || n == 0 {
+		t.Fatal(n, err)
+	}
+	again := func(what string) {
+		t.Helper()
+		img2, err := StoreAreas(ctx, r, disk, size, nil, &img1, 0, "d", "t", nil)
+		if err != nil {
+			t.Fatal(what, err)
+		}
+		if err := r.Flush(ctx); err != nil {
+			t.Fatal(err)
+		}
+		out := &memDisk{b: make([]byte, size)}
+		if err := Write(ctx, r, &img2, out, true, nil); err != nil {
+			t.Fatal(what, err)
+		}
+		if !bytes.Equal(out.b, disk.b) {
+			t.Error(what, "restored disk differs")
+		}
+	}
+	again("block map lost too:")
+	// The block map is there, the blocks are not.
+	if r, err = repo.Init(ctx, mustLocal(t)); err != nil {
+		t.Fatal(err)
+	}
+	if img1.Partitions[0].Maps, err = r.SaveBlockMap(ctx, ids); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	again("blocks lost:")
+}
+
+func mustLocal(t *testing.T) backend.Backend {
+	t.Helper()
+	be, err := backend.OpenLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return be
+}
+
 func TestWriteChanges(t *testing.T) {
 	ctx := context.Background()
 	be, err := backend.OpenLocal(t.TempDir())
@@ -132,5 +210,23 @@ func TestWriteChanges(t *testing.T) {
 	}
 	if !bytes.Equal(replica.b, src.b) {
 		t.Error("replica differs from the source")
+	}
+}
+
+func TestSectorSize(t *testing.T) {
+	disk := func(at int) *bytes.Reader {
+		b := make([]byte, 64<<10)
+		if at > 0 {
+			copy(b[at:], "EFI PART")
+		}
+		return bytes.NewReader(b)
+	}
+	for at, want := range map[int]int{0: 512, 512: 512, 4096: 4096} {
+		if got := SectorSize(disk(at)); got != want {
+			t.Errorf("header at %d: %d byte sectors, want %d", at, got, want)
+		}
+	}
+	if got := SectorSize(bytes.NewReader(nil)); got != 512 {
+		t.Errorf("empty disk: %d", got)
 	}
 }

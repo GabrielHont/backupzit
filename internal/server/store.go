@@ -980,6 +980,7 @@ func (s *Store) claimRunIdle(ctx context.Context, agentID int64, onlyUpdate, idl
 	err := s.db.QueryRow(ctx, `UPDATE runs SET status='running', started_at=now()
 		WHERE id = (SELECT r.id FROM runs r LEFT JOIN jobs j ON j.id=r.job_id WHERE r.agent_id=$1 AND r.status='queued' AND (NOT $2 OR r.kind='agent-update')
 			AND ($3 OR r.kind<>'agent-update') AND NOT `+windowClosed(4)+`
+			AND NOT EXISTS (SELECT 1 FROM runs u WHERE u.agent_id=$1 AND u.kind='agent-update' AND u.status='running') -- it would be cut off (Unirea fork)
 			ORDER BY r.kind IN ('verify','repo-check'), r.queued_at LIMIT 1 FOR UPDATE OF r SKIP LOCKED)
 		RETURNING id`, agentID, onlyUpdate, idle, time.Now().Hour()).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -993,7 +994,9 @@ func (s *Store) claimRunIdle(ctx context.Context, agentID int64, onlyUpdate, idl
 }
 
 // FinishRun records the agent's result. Only runs of that agent in state
-// running can be finished.
+// running can be finished, and those failed because the agent was not heard
+// of for a while: it can finish a backup while its internet line is down, and
+// that backup would be missing from the console (Unirea fork).
 func (s *Store) FinishRun(ctx context.Context, agentID, runID int64, res api.RunResult) error {
 	switch res.Status {
 	case api.StatusSuccess, api.StatusWarning, api.StatusFailed:
@@ -1019,7 +1022,7 @@ func (s *Store) FinishRun(ctx context.Context, agentID, runID int64, res api.Run
 		message=CASE WHEN cancel_reason IS NOT NULL AND $3='failed' THEN cancel_reason ELSE $6 END,
 		notified=CASE WHEN cancel_reason IS NOT NULL AND $3='failed' THEN cancel_by<>'' ELSE notified END,
 		snapshot_id=CASE WHEN kind IN ('backup','image-backup','vm-backup','system-backup','copy','sql-backup','sql-log') THEN $7 ELSE snapshot_id END, details=$8, commands=$9
-		WHERE id=$2 AND agent_id=$1 AND status='running'`,
+		WHERE id=$2 AND agent_id=$1 AND (status='running' OR (status='failed' AND message='`+agentSilent+`'))`,
 		agentID, runID, res.Status, stats, res.Errors, res.Message, res.SnapshotID, details, commands)
 	if err != nil {
 		return err
@@ -1060,7 +1063,7 @@ func (s *Store) FinishRun(ctx context.Context, agentID, runID int64, res api.Run
 // FailStaleRuns marks running runs as failed when their agent stopped polling.
 func (s *Store) FailStaleRuns(ctx context.Context, after time.Duration) (int64, error) {
 	ct, err := s.db.Exec(ctx, `UPDATE runs r SET status='failed', finished_at=now(),
-		message='agent stopped responding while the run was in progress'
+		message='`+agentSilent+`'
 		FROM agents a WHERE a.id=r.agent_id AND r.status='running'
 		AND (a.last_seen_at IS NULL OR a.last_seen_at < now() - make_interval(secs => $1))`, after.Seconds())
 	if err != nil {

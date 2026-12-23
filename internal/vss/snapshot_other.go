@@ -16,5 +16,11 @@ func snapshotVolume(string, time.Duration, ErrorHandler) (string, func() error, 
 	return "", nil, errUnsupported
 }
 
+func snapshotVolumes([]string, time.Duration, ErrorHandler) (map[string]string, func() error, error) {
+	return nil, nil, errUnsupported
+}
+
+func volumeSize(string) uint64 { return 0 }
+
 // Available reports whether snapshots can be created.
 func Available() error { return errUnsupported }

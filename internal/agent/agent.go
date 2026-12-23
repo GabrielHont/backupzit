@@ -587,7 +587,7 @@ func (a *Agent) backup(ctx context.Context, run api.Run) api.RunResult {
 	}
 	// {users} and wildcards become the folders that exist now, so new users
 	// and new folders are included without editing the job.
-	paths, unmatched := fsutil.ExpandSources(run.Paths)
+	paths, unmatched, unread := fsutil.ExpandSources(run.Paths)
 	note := ""
 	if len(unmatched) > 0 {
 		note = "Nothing matched " + strings.Join(unmatched, ", ") + "."
@@ -595,7 +595,7 @@ func (a *Agent) backup(ctx context.Context, run api.Run) api.RunResult {
 	if len(paths) == 0 {
 		return api.RunResult{Status: api.StatusFailed, Message: "Nothing to back up: no folder or file matches " + strings.Join(unmatched, ", ")}
 	}
-	return a.backupPaths(ctx, run, a.withPVEConfigCopy(paths), a.runVSS(run), note)
+	return a.backupPaths(ctx, run, a.withPVEConfigCopy(paths), a.runVSS(run), note, unread...)
 }
 
 func (a *Agent) runVSS(run api.Run) bool {
@@ -606,8 +606,9 @@ func (a *Agent) runVSS(run api.Run) bool {
 }
 
 // backupPaths backs up local paths (or those of a mounted NAS share). note
-// is added to the message of the result.
-func (a *Agent) backupPaths(ctx context.Context, run api.Run, paths []string, useVSS bool, note string) api.RunResult {
+// is added to the message of the result; unread are folders already found
+// unreadable.
+func (a *Agent) backupPaths(ctx context.Context, run api.Run, paths []string, useVSS bool, note string, unread ...string) api.RunResult {
 	r, closeRepo, err := a.openRepo(ctx, run.Repository, true)
 	if err != nil {
 		return failed(fmt.Errorf("open repository: %w", err))
@@ -632,6 +633,7 @@ func (a *Agent) backupPaths(ctx context.Context, run api.Run, paths []string, us
 	if err != nil {
 		return failed(err)
 	}
+	sn.Stats.Errors = append(unread, sn.Stats.Errors...)
 	stats, _ := json.Marshal(sn.Stats)
 	res := api.RunResult{Status: api.StatusSuccess, SnapshotID: sn.ID.String(), Stats: stats, Errors: sn.Stats.Errors}
 	if len(sn.VSSVolumes) > 0 {

@@ -156,11 +156,15 @@ func Run(ctx context.Context, r *repo.Repository, opts Options) (*repo.Snapshot,
 		}
 		var parentTree *repo.Tree
 		if opts.Parent != nil {
+			// Without it every file is read again; a damaged earlier backup
+			// must not make every later one fail (Unirea fork).
 			t, err := r.LoadTree(ctx, opts.Parent.Tree)
-			if err != nil {
-				return nil, fmt.Errorf("load parent tree: %w", err)
+			if err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
-			parentTree = t
+			if err == nil {
+				parentTree = t
+			}
 		}
 		id, err := a.saveVDir(ctx, root, parentTree)
 		if err != nil {
@@ -329,7 +333,28 @@ func (a *Archiver) addError(path string, err error) {
 	a.stats.Errors = append(a.stats.Errors, fmt.Sprintf("%s: %v", path, err))
 }
 
+// windowsOwnFile reports whether p is a file Windows keeps for itself in the
+// root of a drive: the hibernation, page and swap files, and the storage of
+// the shadow copies. They cannot be copied and a restored Windows makes them
+// again, so they are ignored without a warning (Unirea fork).
+func windowsOwnFile(p string) bool {
+	p = strings.ToLower(strings.ReplaceAll(p, "/", `\`))
+	if len(p) < 4 || p[1:3] != `:\` {
+		return false
+	}
+	switch rel := p[3:]; rel {
+	case "hiberfil.sys", "pagefile.sys", "swapfile.sys", "dumpstack.log.tmp":
+		return true
+	default:
+		return strings.HasPrefix(rel, `system volume information\`) &&
+			strings.HasSuffix(rel, "{3808876b-c176-4e48-b7ae-04046e6cc752}")
+	}
+}
+
 func (a *Archiver) excluded(p, name string) bool {
+	if runtime.GOOS == "windows" && windowsOwnFile(p) {
+		return true
+	}
 	for _, pat := range a.opts.Excludes {
 		if strings.ContainsAny(pat, `/\`) {
 			if matchPath(pat, p) {
@@ -449,6 +474,10 @@ func (a *Archiver) archivePath(ctx context.Context, p, name string, parent *repo
 			a.addError(p, fmt.Errorf("unsupported special file: %w", err))
 			return n, false, nil
 		}
+		if strings.Contains(strings.ToLower(target), `volume{`) {
+			// Another drive mounted in this folder: only the folder is kept.
+			a.addError(p, errors.New("another drive is mounted in this folder and is not in this backup; add it to the backup separately"))
+		}
 		n.Type = repo.NodeSymlink
 		n.LinkTarget = target
 		return n, true, nil
@@ -482,6 +511,8 @@ var openDatabases = map[string]bool{
 	".mdf": true, ".ndf": true, ".ldf": true, ".fdb": true, ".gdb": true, ".ib": true, ".ibd": true,
 	".mdb": true, ".accdb": true, ".sqlite": true, ".sqlite3": true, ".db": true, ".db3": true, ".dbf": true,
 	".cdx": true, ".edb": true, ".myd": true, ".myi": true, ".nsf": true, ".pst": true, ".ost": true,
+	".dat": true, ".fpt": true, ".ntx": true, ".mdx": true, ".px": true, ".mb": true, ".btr": true, ".mkd": true,
+	".sdf": true, ".wal": true, ".db-wal": true, ".sqlite-wal": true, ".log": true,
 	".vhd": true, ".vhdx": true, ".avhdx": true, ".vmdk": true, ".vdi": true, ".qcow2": true,
 }
 

@@ -1,6 +1,7 @@
 package fsutil
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -53,7 +54,7 @@ func defaultUsersRoot() string {
 var systemProfiles = []string{"all users", "default", "default user", "defaultuser0", "public", "wdagutilityaccount", "shared", "guest"}
 
 // userProfiles lists the profile folders of the users of this computer.
-func userProfiles() []string {
+func userProfiles(failed func(string, error)) []string {
 	root := usersRoot()
 	entries, err := os.ReadDir(root)
 	var out []string
@@ -63,6 +64,8 @@ func userProfiles() []string {
 				out = append(out, filepath.Join(root, e.Name()))
 			}
 		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		failed(root, err)
 	}
 	if goos == "linux" {
 		for _, h := range homeDirs {
@@ -99,9 +102,17 @@ func inSystemProfile(p string) bool {
 // with the folders and files that exist now. Plain paths are kept as they
 // are. unmatched lists the patterns that matched nothing, which is no error:
 // a computer may have no such folder, or a job can hold the paths of
-// several operating systems.
-func ExpandSources(sources []string) (paths, unmatched []string) {
+// several operating systems. unread lists folders a pattern had to look into
+// and could not ("path: reason"): what they hold is not in the backup, and
+// the firm must hear of it (Unirea fork).
+func ExpandSources(sources []string) (paths, unmatched, unread []string) {
 	seen := map[string]bool{}
+	failed := func(dir string, err error) {
+		line := dir + ": " + err.Error()
+		if !slices.Contains(unread, line) {
+			unread = append(unread, line)
+		}
+	}
 	add := func(p string) {
 		if !seen[p] {
 			seen[p] = true
@@ -119,9 +130,9 @@ func ExpandSources(sources []string) (paths, unmatched []string) {
 		}
 		var found []string
 		if hasUsersToken(src) {
-			found = expandUsers(src)
+			found = expandUsers(src, failed)
 		} else {
-			found = glob(src)
+			found = glob(src, failed)
 		}
 		if len(found) == 0 {
 			unmatched = append(unmatched, src)
@@ -130,23 +141,23 @@ func ExpandSources(sources []string) (paths, unmatched []string) {
 			add(p)
 		}
 	}
-	return paths, unmatched
+	return paths, unmatched, unread
 }
 
 // expandUsers resolves {users}/sub for each profile. On Windows a folder
 // that OneDrive moved (Desktop, Documents, Pictures) is found there too.
-func expandUsers(src string) []string {
+func expandUsers(src string, failed func(string, error)) []string {
 	sub := strings.Trim(src[len(UsersToken):], `/\`)
 	var out []string
-	for _, prof := range userProfiles() {
+	for _, prof := range userProfiles(failed) {
 		if sub == "" {
 			out = append(out, prof)
 			continue
 		}
 		pattern := filepath.Join(prof, filepath.FromSlash(strings.ReplaceAll(sub, `\`, "/")))
-		out = append(out, glob(pattern)...)
+		out = append(out, glob(pattern, failed)...)
 		if goos == "windows" {
-			out = append(out, glob(filepath.Join(prof, "OneDrive*", filepath.FromSlash(strings.ReplaceAll(sub, `\`, "/"))))...)
+			out = append(out, glob(filepath.Join(prof, "OneDrive*", filepath.FromSlash(strings.ReplaceAll(sub, `\`, "/"))), failed)...)
 		}
 	}
 	return out
@@ -154,11 +165,11 @@ func expandUsers(src string) []string {
 
 // glob returns the existing paths matching a pattern, without those in
 // system profiles. A pattern without wildcards matches itself if it exists.
-func glob(pattern string) []string {
+func glob(pattern string, failed func(string, error)) []string {
 	var matches []string
 	if strings.ContainsAny(pattern, "*?") {
 		if goos == "windows" {
-			matches = globFold(pattern)
+			matches = globFold(pattern, failed)
 		} else {
 			matches, _ = filepath.Glob(pattern)
 		}
@@ -178,7 +189,7 @@ func glob(pattern string) []string {
 // globFold is filepath.Glob without regard to upper and lower case, as
 // Windows treats names: C:\users\*\desktop finds C:\Users\Ana\Desktop.
 // Matches carry the names as they are on disk.
-func globFold(pattern string) []string {
+func globFold(pattern string, failed func(string, error)) []string {
 	vol := filepath.VolumeName(pattern)
 	parts := strings.FieldsFunc(pattern[len(vol):], func(r rune) bool { return r == '\\' || r == '/' })
 	cur := []string{vol + string(filepath.Separator)}
@@ -190,6 +201,11 @@ func globFold(pattern string) []string {
 		for _, dir := range cur {
 			entries, err := os.ReadDir(dir)
 			if err != nil {
+				// A link ("My Documents" of old programs) or a file is no
+				// folder to look into, and system profiles are no person's.
+				if fi, lerr := os.Lstat(dir); lerr == nil && fi.IsDir() && !inSystemProfile(dir) {
+					failed(dir, err)
+				}
 				continue
 			}
 			pat := strings.ToLower(part)

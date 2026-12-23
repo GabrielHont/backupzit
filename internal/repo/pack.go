@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 )
 
 // Pack file layout:
@@ -37,6 +38,7 @@ const maxBlobRaw = 1 << 30
 type packBuilder struct {
 	buf   []byte
 	blobs []PackedBlob
+	sums  []uint32 // of each blob as it was checked, see finish
 }
 
 func (p *packBuilder) add(t BlobType, id ID, stored []byte, rawLen int) {
@@ -47,13 +49,23 @@ func (p *packBuilder) add(t BlobType, id ID, stored []byte, rawLen int) {
 		Length: uint32(len(stored)), // #nosec G115 -- a pack holds a few hundred MiB at most, far below 4 GiB
 		Raw:    uint32(rawLen),      // #nosec G115 -- a pack holds a few hundred MiB at most, far below 4 GiB
 	})
+	p.sums = append(p.sums, crc32.Checksum(stored, castagnoli))
 	p.buf = append(p.buf, stored...)
 }
 
 func (p *packBuilder) size() int { return len(p.buf) }
 
-// finish appends the (sealed) header and returns the complete pack and its ID.
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+// finish appends the (sealed) header and returns the complete pack and its
+// ID. The blobs waited in memory until the pack was full: one that changed
+// there would get a valid pack ID, so they are checked first (Unirea fork).
 func (p *packBuilder) finish(seal func([]byte) []byte) ([]byte, ID, []PackedBlob, error) {
+	for i, b := range p.blobs {
+		if crc32.Checksum(p.buf[b.Offset:b.Offset+b.Length], castagnoli) != p.sums[i] {
+			return nil, ID{}, nil, ErrMemory
+		}
+	}
 	hdr, err := json.Marshal(p.blobs)
 	if err != nil {
 		return nil, ID{}, nil, err

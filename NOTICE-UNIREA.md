@@ -75,3 +75,31 @@ Changes made by Unirea Cloud, starting 7 November 2026:
   pieces, by its NTFS runs, so a file scattered over the disk is read ahead
   too; the window counts different blocks, and bytes past the initialized
   size are not loaded.
+- **Backups that end well and hold what they say** (23 December 2026):
+  - the page, swap and hibernation files are left out without a warning, in
+    file backups too; Windows makes them again;
+  - every new block is decoded again and compared before it is uploaded, with
+    checksums up to the upload: a computer with faulty memory (RAM) no longer
+    stores wrong data silently, and the run says that the memory must be tested;
+  - all drives of a backup are snapshotted at the same moment (VSS snapshot
+    set, with a fall back to one by one, reported), and a database or VM writer
+    that failed to prepare its data is reported. **Written without a Windows
+    computer to try it on;**
+  - a run whose agent restarted no longer stays "running" for ever, which also
+    kept every later backup of its job from starting; a result that arrives
+    after a long loss of the connection is accepted;
+  - an unreadable part of an older backup no longer fails the new ones: files,
+    blocks and VM changes that relied on it are read again;
+  - retention waits when the backup just made looks like ransomware or a mass
+    deletion (`repo.Unusual`), instead of removing the last good one first;
+  - another drive mounted in a folder, and folders a pattern such as
+    `C:\Date\*\Acte` cannot look into, are reported instead of left out
+    silently; more file types that programs keep open are read every time;
+  - an MBR image fits the disk it came from, whose last partition may end where
+    the disk ends; Hyper-V disks with 4096 byte sectors are created as such;
+  - downloads: a repository stays open while a request reads from it; a VM
+    archive lists what could not be read and is broken off when cut short;
+  - no run is given to an agent that is replacing itself.
+  Not covered: several nodes of a Hyper-V cluster making the first backup of a
+  shared repository at the same moment; NTFS alternate data streams in file
+  backups (disk images hold them); the LDM database of dynamic MBR disks.

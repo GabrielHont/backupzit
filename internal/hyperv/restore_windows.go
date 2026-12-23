@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/max-zit/backupzit/internal/diskimg"
+	"github.com/max-zit/backupzit/internal/imaging"
 	"github.com/max-zit/backupzit/internal/repo"
 )
 
@@ -188,8 +189,16 @@ func Restore(ctx context.Context, r *repo.Repository, sn *repo.Snapshot, opts Re
 		if _, err := os.Stat(file); err == nil {
 			file = filepath.Join(dir, strings.ReplaceAll(d.Key, ":", "-")+"-"+strconv.FormatInt(time.Now().Unix(), 10)+".vhdx")
 		}
-		opts.Log("writing disk", "key", d.Key, "file", file)
-		if _, err := ps(ctx, `New-VHD -Path `+psq(file)+` -SizeBytes `+strconv.FormatUint(d.Size, 10)+` -Dynamic | Out-Null`); err != nil {
+		sector := 512
+		if img := &sn.Images[d.Image]; len(img.Partitions) == 1 {
+			rd, err := imaging.NewPartitionReader(ctx, r, &img.Partitions[0])
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", d.Key, err)
+			}
+			sector = diskimg.SectorSize(rd)
+		}
+		opts.Log("writing disk", "key", d.Key, "file", file, "sector", sector)
+		if _, err := ps(ctx, `New-VHD -Path `+psq(file)+` -SizeBytes `+strconv.FormatUint(d.Size, 10)+` -LogicalSectorSizeBytes `+strconv.Itoa(sector)+` -Dynamic | Out-Null`); err != nil {
 			return nil, fmt.Errorf("create %s: %w", file, err)
 		}
 		created = append(created, file)

@@ -139,7 +139,7 @@ func makeSource(t *testing.T, root string, rng *rand.Rand) {
 	}
 	// Many small files.
 	for i := 0; i < 300; i++ {
-		writeFile(t, filepath.Join(root, "many", fmt.Sprintf("d%02d", i%10), fmt.Sprintf("f%03d.dat", i)), randBytes(rng, rng.Intn(20000)))
+		writeFile(t, filepath.Join(root, "many", fmt.Sprintf("d%02d", i%10), fmt.Sprintf("f%03d.bin", i)), randBytes(rng, rng.Intn(20000)))
 	}
 	// Deep path beyond the classic 260 character Windows limit.
 	deep := root

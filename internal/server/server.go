@@ -46,6 +46,8 @@ type Server struct {
 	store *Store
 	// dups finds agent enrollments used by two machines at once.
 	dups *dupTracker
+	// idle finds runs their agent no longer knows about.
+	idle idleTracker
 	// deploys are agent installations started from the console.
 	deploys    *deployer
 	deployOnce sync.Once

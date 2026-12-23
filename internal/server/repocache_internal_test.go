@@ -159,3 +159,37 @@ func TestRepoCacheTrimIdle(t *testing.T) {
 	}
 	_ = r.Close()
 }
+
+// Unirea fork: a repository stays open for as long as the request that asked
+// for it, however long its download takes.
+func TestRepoOpenDuringRequest(t *testing.T) {
+	c := newRepoCache()
+	r, cc := cachedTestRepo(t)
+	c.repos["s3://x"] = &cachedRepo{r: r, used: time.Now()}
+	ctx, end := context.WithCancel(context.Background())
+	if got, err := c.repo(ctx, Target{}, "s3://x"); err != nil || got != r {
+		t.Fatal(got, err)
+	}
+	state := func() (open int) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, cr := range c.repos {
+			cr.used = time.Now().Add(-2 * cacheTTL)
+		}
+		runAll(c.expire())
+		return len(c.repos)
+	}
+	if state() != 1 || cc.closed.Load() != 0 {
+		t.Fatal("closed while the request reads from it")
+	}
+	end()
+	for i := 0; state() != 0; i++ {
+		if i > 200 {
+			t.Fatal("still open after the request ended")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cc.closed.Load() != 1 {
+		t.Fatalf("closed %d times", cc.closed.Load())
+	}
+}

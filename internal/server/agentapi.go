@@ -103,6 +103,15 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	// A busy agent may take another run if it can run several at once
 	// (MaxRuns); agent updates wait until it is idle.
 	free := !req.Busy || (req.Parallel && req.Running < max(a.MaxRuns, 1) && !held)
+	if s.idle.lost(a.ID, req.Busy || held, s.clock()) {
+		// The agent restarted in the middle of a run: it would stay "running"
+		// for ever, and no other backup of its job would start.
+		if n, err := s.store.failForgottenRuns(r.Context(), a.ID, idleGrace); err != nil {
+			s.log.Error("fail forgotten runs", "agent", a.Hostname, "err", err)
+		} else if n > 0 {
+			s.log.Warn("marked runs the agent no longer has as failed", "agent", a.Hostname, "count", n)
+		}
+	}
 	if req.Busy {
 		resp.Cancel = s.store.cancelRequests(r.Context(), a.ID)
 	}

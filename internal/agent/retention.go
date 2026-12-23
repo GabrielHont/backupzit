@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,6 +59,7 @@ func (a *Agent) cleanDone(url string) {
 // succeeded; they are reported as text.
 func (a *Agent) applyRetention(ctx context.Context, r *repo.Repository, run api.Run) (forgotten []string, msg string, damage []string) {
 	var remove []*repo.Snapshot
+	held := ""
 	if run.Retention != nil && !run.Retention.Empty() && run.JobID != 0 {
 		sns, err := r.ListSnapshots(ctx)
 		if err != nil {
@@ -79,9 +81,16 @@ func (a *Agent) applyRetention(ctx context.Context, r *repo.Repository, run api.
 				remove = append(remove, sn)
 			}
 		}
+		if why := unusual(mine); len(remove) > 0 && why != "" {
+			// The last good backup may be among them: they stay at least
+			// until the next backup. The console pauses retention itself if
+			// it finds this backup suspicious too.
+			remove, held = nil, "old backups kept, this backup is unusual: "+why
+			a.log.Warn("old backups kept: this backup is unusual", "run", run.ID, "why", why)
+		}
 	}
 	if len(remove) == 0 && !a.cleanDue(run.Repository.URL) {
-		return nil, "", nil
+		return nil, held, nil
 	}
 	wait := lockWait
 	if len(remove) == 0 {
@@ -91,7 +100,7 @@ func (a *Agent) applyRetention(ctx context.Context, r *repo.Repository, run api.
 	if err != nil {
 		if len(remove) == 0 {
 			a.log.Info("search for unused data put off", "run", run.ID, "err", err)
-			return nil, "", nil
+			return nil, held, nil
 		}
 		return nil, "retention skipped: " + err.Error(), nil
 	}
@@ -107,7 +116,7 @@ func (a *Agent) applyRetention(ctx context.Context, r *repo.Repository, run api.
 	removed := count(len(forgotten), "old backup", "old backups")
 	if err != nil {
 		if len(forgotten) == 0 {
-			return nil, "", []string{fmt.Sprintf("freeing unused space failed: %v", err)}
+			return nil, held, []string{fmt.Sprintf("freeing unused space failed: %v", err)}
 		}
 		return forgotten, "removed " + removed, []string{fmt.Sprintf("freeing space failed: %v", err)}
 	}
@@ -128,7 +137,24 @@ func (a *Agent) applyRetention(ctx context.Context, r *repo.Repository, run api.
 	case st.BytesFreed > 0:
 		msg = "freed " + humanSize(st.BytesFreed) + " no backup used"
 	}
+	if held != "" {
+		msg = strings.TrimSuffix(held+"; "+msg, "; ")
+	}
 	return forgotten, msg, damage
+}
+
+// unusual compares the newest backup of a job with the ones before it.
+func unusual(mine []*repo.Snapshot) string {
+	s := slices.Clone(mine)
+	slices.SortFunc(s, func(a, b *repo.Snapshot) int { return b.Time.Compare(a.Time) })
+	if len(s) < 2 {
+		return ""
+	}
+	var hist []repo.SnapshotStats
+	for _, sn := range s[1:min(len(s), 11)] {
+		hist = append(hist, sn.Stats)
+	}
+	return strings.Join(repo.Unusual(len(s[0].Images) == 0, s[0].Stats, hist), "; ")
 }
 
 func humanSize(b uint64) string {
@@ -157,6 +183,10 @@ func (a *Agent) withRetention(ctx context.Context, r *repo.Repository, run api.R
 	}
 	forgotten, msg, damage := a.applyRetention(ctx, r, run)
 	res.Forgotten = forgotten
+	if n := r.Stats().WrongInMemory; n > 0 {
+		damage = append(damage, fmt.Sprintf("this computer changed data in its memory %s while it was being stored; it was stored again correctly, but the memory (RAM) is probably faulty and must be tested",
+			count(n, "time", "times")))
+	}
 	if len(damage) > 0 {
 		res.Status = api.StatusWarning
 		res.Errors = append(res.Errors, damage...)

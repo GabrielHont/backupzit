@@ -75,7 +75,12 @@ func Restore(ctx context.Context, r *repo.Repository, sn *repo.Snapshot, opts Re
 	for _, p := range img.Partitions {
 		needed = max(needed, p.Offset+p.Length)
 	}
-	needed += 1 << 20 // room for the backup GPT
+	if img.Style == StyleGPT {
+		// The copy of the partition table at the end of the disk. An MBR disk
+		// has none: a partition may end where the disk ends, and asking for
+		// more refused the very disk the image came from (Unirea fork).
+		needed += 33 * uint64(img.SectorSize)
+	}
 	if target.Size < needed {
 		return nil, fmt.Errorf("target disk %d is too small: %d bytes, image needs %d", opts.TargetDisk, target.Size, needed)
 	}

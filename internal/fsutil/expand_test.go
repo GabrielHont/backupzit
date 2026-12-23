@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -42,7 +43,7 @@ func TestExpandUsersWindows(t *testing.T) {
 		"Public/Desktop", "Default/Desktop", ".hidden/Desktop")
 	setProfiles(t, "windows", root)
 
-	got, unmatched := ExpandSources([]string{"{users}/Desktop", `{USERS}\Documents`, "{users}/Downloads"})
+	got, unmatched, _ := ExpandSources([]string{"{users}/Desktop", `{USERS}\Documents`, "{users}/Downloads"})
 	want := []string{"ana/Desktop", "marko/OneDrive - MaxZit/Desktop", "ana/Documents", "marko/Documents"}
 	if r := rel(t, root, got); !slices.Equal(r, want) {
 		t.Fatalf("paths = %v, want %v", r, want)
@@ -50,7 +51,7 @@ func TestExpandUsersWindows(t *testing.T) {
 	if !slices.Equal(unmatched, []string{"{users}/Downloads"}) {
 		t.Fatalf("unmatched = %v", unmatched)
 	}
-	got, _ = ExpandSources([]string{"{users}"})
+	got, _, _ = ExpandSources([]string{"{users}"})
 	if r := rel(t, root, got); !slices.Equal(r, []string{"ana", "marko"}) {
 		t.Fatalf("whole profiles = %v", r)
 	}
@@ -62,7 +63,7 @@ func TestExpandWildcards(t *testing.T) {
 	setProfiles(t, "linux", root)
 
 	plain := filepath.Join(root, "data")
-	got, unmatched := ExpandSources([]string{
+	got, unmatched, _ := ExpandSources([]string{
 		filepath.Join(root, "*", "Desktop"),      // system profile Public left out
 		filepath.Join(root, "data", "*", "docs"), // any wildcard folder
 		plain, plain,                             // plain paths kept once
@@ -83,7 +84,7 @@ func TestExpandUsersLinuxRoot(t *testing.T) {
 	admin := filepath.Join(root, "root")
 	mkdirs(t, root, "home/ana/Documents", "root/Documents")
 	setProfiles(t, "linux", home, admin, filepath.Join(root, "missing"))
-	got, _ := ExpandSources([]string{"{users}/Documents"})
+	got, _, _ := ExpandSources([]string{"{users}/Documents"})
 	if r := rel(t, root, got); !slices.Equal(r, []string{"home/ana/Documents", "root/Documents"}) {
 		t.Fatalf("paths = %v", r)
 	}
@@ -105,9 +106,38 @@ func TestExpandWildcardsFoldCase(t *testing.T) {
 	root := t.TempDir()
 	mkdirs(t, root, "Ana/Desktop", "Marko/DESKTOP", "Data/Proj1/Docs")
 	setProfiles(t, "windows", root)
-	got, _ := ExpandSources([]string{filepath.Join(root, "*", "desktop"), filepath.Join(root, "data", "PROJ*", "docs")})
+	got, _, _ := ExpandSources([]string{filepath.Join(root, "*", "desktop"), filepath.Join(root, "data", "PROJ*", "docs")})
 	want := []string{"Ana/Desktop", "Marko/DESKTOP", "Data/Proj1/Docs"}
 	if r := rel(t, root, got); !slices.Equal(r, want) {
 		t.Fatalf("paths = %v, want %v", r, want)
+	}
+}
+
+func TestExpandUnreadable(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every folder")
+	}
+	root := t.TempDir()
+	mkdirs(t, root, "date/ana/docs", "date/ion/docs", "users/Public/docs")
+	setProfiles(t, "windows", filepath.Join(root, "users"))
+	for _, d := range []string{"date/ion", "users/Public"} {
+		d = filepath.Join(root, filepath.FromSlash(d))
+		if err := os.Chmod(d, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(d, 0o755) })
+	}
+	got, unmatched, unread := ExpandSources([]string{
+		filepath.Join(root, "date", "*", "docs"), filepath.Join(root, "date", "*", "docs", "*"),
+		filepath.Join(root, "users", "*", "docs"), // a system profile is no loss
+	})
+	if r := rel(t, root, got); !slices.Equal(r, []string{"date/ana/docs"}) {
+		t.Fatalf("paths = %v", r)
+	}
+	if len(unmatched) != 2 {
+		t.Fatalf("unmatched = %v", unmatched)
+	}
+	if len(unread) != 1 || !strings.HasPrefix(unread[0], filepath.Join(root, "date", "ion")+": ") {
+		t.Fatalf("unread = %v", unread)
 	}
 }

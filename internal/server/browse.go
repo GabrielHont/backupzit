@@ -188,10 +188,16 @@ func (c *repoCache) release(cv *cachedVolume, cr *cachedRepo) {
 // ErrBrowseLocal means the repository lives on the agent's own disk.
 var ErrBrowseLocal = errors.New("this backup is stored on a local path of the agent; the console can only browse backups on network storage (SFTP, S3 or SMB)")
 
+// repo returns the cached repository, in use until ctx (the request's) is
+// done: a download longer than cacheTTL had it closed by the next visitor
+// (Unirea fork).
 func (c *repoCache) repo(ctx context.Context, t Target, url string) (*repo.Repository, error) {
-	cr, err := c.openRepo(ctx, t, url, false)
+	cr, err := c.openRepo(ctx, t, url, ctx.Done() != nil)
 	if err != nil {
 		return nil, err
+	}
+	if ctx.Done() != nil {
+		context.AfterFunc(ctx, func() { c.release(nil, cr) })
 	}
 	return cr.r, nil
 }
