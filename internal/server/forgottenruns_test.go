@@ -49,6 +49,15 @@ func TestForgottenRuns(t *testing.T) {
 	if err := e.store.FinishRun(e.ctx, agent, fresh, res); err == nil {
 		t.Fatal("finished twice")
 	}
+	// A restore reported lost stays lost.
+	var restore int64
+	row(&restore, `INSERT INTO runs(agent_id, kind, status, repo_url, started_at) VALUES($1,'image-restore','running','file:///x',now()) RETURNING id`, agent)
+	if _, err := e.store.FailStaleRuns(e.ctx, 10*time.Minute); err != nil || status(restore) != "failed" {
+		t.Fatal(status(restore), err)
+	}
+	if err := e.store.FinishRun(e.ctx, agent, restore, res); err == nil {
+		t.Fatal("a late restore was accepted")
+	}
 }
 
 // While an agent replaces itself no other run starts: the installer would

@@ -98,6 +98,10 @@ type Repository struct {
 	sent     sync.Map
 	lockLost bool
 	locks    map[*Lock]struct{} // held now
+	// unreadable holds the blobs (BlobHandle) this session could not read
+	// from any pack that lists them: SaveBlob stores them again instead of
+	// counting them as known (Unirea fork).
+	unreadable sync.Map
 	// closed: Close was called; no more uploads start.
 	closed bool
 	// stopUploads cancels the background uploads (Close).
@@ -461,11 +465,12 @@ func (r *Repository) SaveBlob(ctx context.Context, t BlobType, data []byte) (ID,
 		r.mu.Unlock()
 		return id, false, errClosed
 	}
-	if _, ok := r.pending[h]; ok || r.idx.Has(h) {
+	if _, ok := r.pending[h]; ok || r.Known(h) {
 		r.stats.DupBlobs++
 		r.mu.Unlock()
 		return id, false, nil
 	}
+	r.unreadable.Delete(h) // a good copy is on its way
 	// Reserved: the same data saved meanwhile counts as a duplicate, and
 	// Flush waits until it is in the pack.
 	r.pending[h] = struct{}{}
@@ -699,7 +704,19 @@ func (r *Repository) LoadBlob(ctx context.Context, t BlobType, id ID) ([]byte, e
 			return b, nil
 		}
 	}
+	if ctx.Err() == nil {
+		r.unreadable.Store(h, struct{}{})
+	}
 	return nil, err
+}
+
+// Known reports whether the storage has the blob, as far as this session
+// knows: the index lists it and no attempt to read it failed.
+func (r *Repository) Known(h BlobHandle) bool {
+	if _, bad := r.unreadable.Load(h); bad {
+		return false
+	}
+	return r.idx.Has(h)
 }
 
 func (r *Repository) loadAt(ctx context.Context, h BlobHandle, loc Location) ([]byte, error) {

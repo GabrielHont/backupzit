@@ -89,7 +89,8 @@ Changes made by Unirea Cloud, starting 7 November 2026:
     kept every later backup of its job from starting; a result that arrives
     after a long loss of the connection is accepted;
   - an unreadable part of an older backup no longer fails the new ones: files,
-    blocks and VM changes that relied on it are read again;
+    blocks and VM changes that relied on it are read again, and what could not
+    be read is stored again instead of being counted as already there;
   - retention waits when the backup just made looks like ransomware or a mass
     deletion (`repo.Unusual`), instead of removing the last good one first;
   - another drive mounted in a folder, and folders a pattern such as

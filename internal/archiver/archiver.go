@@ -352,9 +352,6 @@ func windowsOwnFile(p string) bool {
 }
 
 func (a *Archiver) excluded(p, name string) bool {
-	if runtime.GOOS == "windows" && windowsOwnFile(p) {
-		return true
-	}
 	for _, pat := range a.opts.Excludes {
 		if strings.ContainsAny(pat, `/\`) {
 			if matchPath(pat, p) {
@@ -445,7 +442,8 @@ func (a *Archiver) archivePath(ctx context.Context, p, name string, parent *repo
 		}
 		t := &repo.Tree{}
 		for _, e := range entries {
-			if a.excluded(filepath.Join(p, e.Name()), e.Name()) {
+			if full := filepath.Join(p, e.Name()); a.excluded(full, e.Name()) ||
+				(runtime.GOOS == "windows" && !e.IsDir() && windowsOwnFile(full)) {
 				continue
 			}
 			var pn *repo.Node
@@ -618,9 +616,8 @@ func (a *Archiver) archiveFile(ctx context.Context, p string, fi fs.FileInfo, n 
 }
 
 func (a *Archiver) allBlobsKnown(ids []repo.ID) bool {
-	idx := a.r.Index()
 	for _, id := range ids {
-		if !idx.Has(repo.BlobHandle{Type: repo.DataBlob, ID: id}) {
+		if !a.r.Known(repo.BlobHandle{Type: repo.DataBlob, ID: id}) {
 			return false
 		}
 	}

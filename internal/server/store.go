@@ -996,7 +996,9 @@ func (s *Store) claimRunIdle(ctx context.Context, agentID int64, onlyUpdate, idl
 // FinishRun records the agent's result. Only runs of that agent in state
 // running can be finished, and those failed because the agent was not heard
 // of for a while: it can finish a backup while its internet line is down, and
-// that backup would be missing from the console (Unirea fork).
+// that backup would be missing from the console (Unirea fork). Not restores:
+// their plan was closed as failed meanwhile, and the agent would restart the
+// computer on our word.
 func (s *Store) FinishRun(ctx context.Context, agentID, runID int64, res api.RunResult) error {
 	switch res.Status {
 	case api.StatusSuccess, api.StatusWarning, api.StatusFailed:
@@ -1022,7 +1024,8 @@ func (s *Store) FinishRun(ctx context.Context, agentID, runID int64, res api.Run
 		message=CASE WHEN cancel_reason IS NOT NULL AND $3='failed' THEN cancel_reason ELSE $6 END,
 		notified=CASE WHEN cancel_reason IS NOT NULL AND $3='failed' THEN cancel_by<>'' ELSE notified END,
 		snapshot_id=CASE WHEN kind IN ('backup','image-backup','vm-backup','system-backup','copy','sql-backup','sql-log') THEN $7 ELSE snapshot_id END, details=$8, commands=$9
-		WHERE id=$2 AND agent_id=$1 AND (status='running' OR (status='failed' AND message='`+agentSilent+`'))`,
+		WHERE id=$2 AND agent_id=$1 AND (status='running' OR (status='failed' AND message='`+agentSilent+`'
+			AND kind IN ('backup','image-backup','vm-backup','system-backup','copy','sql-backup','sql-log')))`,
 		agentID, runID, res.Status, stats, res.Errors, res.Message, res.SnapshotID, details, commands)
 	if err != nil {
 		return err

@@ -165,7 +165,7 @@ func StoreAreas(ctx context.Context, r *repo.Repository, f io.ReaderAt, size uin
 	// A block of the earlier backup whose data the storage lost (or that was
 	// found damaged) is not in the index any more: it is read again, or this
 	// backup would succeed and could not be restored (Unirea fork).
-	known := func(id repo.ID) bool { return r.Index().Has(repo.BlobHandle{Type: repo.DataBlob, ID: id}) }
+	known := func(id repo.ID) bool { return r.Known(repo.BlobHandle{Type: repo.DataBlob, ID: id}) }
 	for b, id := range ids {
 		if !id.IsNull() && !known(id) {
 			read[b] = true
