@@ -91,6 +91,8 @@ type Repository struct {
 	// loadedIndex names the index files r.idx was built from, so taking a
 	// lock can tell whether somebody else changed them since.
 	loadedIndex map[string]struct{}
+	follow      bool       // see FollowNewBackups
+	again       sync.Mutex // one index load at a time in lookupAgain
 	// lockLost: a lock this repository held was not refreshed in time, so
 	// another client may have deleted data it relies on.
 	// sent holds the names of the packs and index files written since the last
@@ -680,6 +682,9 @@ func (r *Repository) Flush(ctx context.Context) error {
 func (r *Repository) LoadBlob(ctx context.Context, t BlobType, id ID) ([]byte, error) {
 	h := BlobHandle{Type: t, ID: id}
 	loc, ok := r.idx.Lookup(h)
+	if !ok && r.follow {
+		loc, ok = r.lookupAgain(ctx, h)
+	}
 	if !ok {
 		return nil, fmt.Errorf("%s blob %s not found in index", t, id.Short())
 	}
@@ -708,6 +713,28 @@ func (r *Repository) LoadBlob(ctx context.Context, t BlobType, id ID) ([]byte, e
 		r.unreadable.Store(h, struct{}{})
 	}
 	return nil, err
+}
+
+// FollowNewBackups makes a session that only reads (the console's) load the
+// index again when a blob is missing from it. Not for one that writes: the
+// reload would bring back packs it found missing. Call it right after Open.
+func (r *Repository) FollowNewBackups() { r.follow = true }
+
+// lookupAgain looks for a blob the index does not have after loading the index
+// again, if its files changed: the console keeps a repository open while
+// backups add to it, and a backup made since could not be browsed (Unirea
+// fork, 24 December 2026). One load at a time: the others waiting here find
+// the blob in what it brought.
+func (r *Repository) lookupAgain(ctx context.Context, h BlobHandle) (Location, bool) {
+	r.again.Lock()
+	defer r.again.Unlock()
+	if loc, ok := r.idx.Lookup(h); ok {
+		return loc, true
+	}
+	if r.refreshIndex(ctx) != nil {
+		return Location{}, false
+	}
+	return r.idx.Lookup(h)
 }
 
 // Known reports whether the storage has the blob, as far as this session

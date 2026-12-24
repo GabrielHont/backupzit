@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync/atomic"
@@ -69,13 +70,10 @@ func TestRepoCacheLeases(t *testing.T) {
 	cr2 := &cachedRepo{r: r2, used: old, vols: 1}
 	c.repos["s3://y"] = cr2
 	c.vols["snap/4"] = &cachedVolume{v: &imaging.Volume{}, repo: cr2, used: old}
-	// The first pass closes the volume; the repository, still counting it then, goes on the next.
-	for range 2 {
-		c.mu.Lock()
-		closers := c.expire()
-		c.mu.Unlock()
-		runAll(closers)
-	}
+	c.mu.Lock()
+	closers := c.expire()
+	c.mu.Unlock()
+	runAll(closers)
 	if len(c.repos) != 0 || len(c.vols) != 0 || cc2.closed.Load() != 1 {
 		t.Fatalf("idle expiry: %d repos, %d volumes, %d closes", len(c.repos), len(c.vols), cc2.closed.Load())
 	}
@@ -191,5 +189,25 @@ func TestRepoOpenDuringRequest(t *testing.T) {
 	}
 	if cc.closed.Load() != 1 {
 		t.Fatalf("closed %d times", cc.closed.Load())
+	}
+}
+
+// Unirea fork: the first visit after a pause does not get the repository of
+// the visit before, whose index does not know the backups made meanwhile
+// (a firm, 24 December 2026: "block map not found in index").
+func TestRepoOpenedAgainAfterPause(t *testing.T) {
+	c := newRepoCache()
+	r, cc := cachedTestRepo(t)
+	old := time.Now().Add(-2 * cacheTTL)
+	cr := &cachedRepo{r: r, used: old, vols: 1}
+	c.repos["s3://x"] = cr
+	c.vols["snap/1003"] = &cachedVolume{v: &imaging.Volume{}, repo: cr, used: old}
+	// A local target cannot be opened by the console, so this error says that
+	// it tried to open the repository again instead of using the old one.
+	if got, err := c.openRepo(context.Background(), Target{Kind: "local"}, "s3://x", true); !errors.Is(err, ErrBrowseLocal) {
+		t.Fatalf("got the old repository (%v), error %v", got == cr, err)
+	}
+	if cc.closed.Load() != 1 || cr.vols != 0 || len(c.vols) != 0 {
+		t.Fatalf("%d closes, %d volumes counted, %d cached", cc.closed.Load(), cr.vols, len(c.vols))
 	}
 }

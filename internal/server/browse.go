@@ -125,12 +125,22 @@ func (c *repoCache) expire() []func() {
 		}
 	}
 	closers = append(closers, c.trimIdle()...)
+	inUse := map[*cachedRepo]bool{}
+	for _, v := range c.vols {
+		inUse[v.repo] = true
+	}
 	for k, r := range c.repos {
-		// Volumes being closed above still count in r.vols: the repository waits for the next pass.
-		if r.active == 0 && r.vols == 0 && time.Since(r.used) > cacheTTL {
+		// An idle repository leaves the cache in the same pass as its volumes,
+		// and closes with the last of them. It used to wait for the next pass:
+		// the first visit after days then got it with its old index, which
+		// does not know the backups made since ("not found in index"), and
+		// every new try within cacheTTL kept it (Unirea fork, 24 December 2026).
+		if r.active == 0 && !inUse[r] && time.Since(r.used) > cacheTTL {
 			delete(c.repos, k)
 			r.retired = true
-			closers = append(closers, r.close)
+			if r.vols == 0 {
+				closers = append(closers, r.close)
+			}
 		}
 	}
 	return closers
@@ -235,6 +245,7 @@ func (c *repoCache) openRepo(ctx context.Context, t Target, url string, lease bo
 		_ = be.Close()
 		return nil, fmt.Errorf("open repository: %w", err)
 	}
+	r.FollowNewBackups() // the console only reads through it
 	cr := &cachedRepo{r: r, used: time.Now()}
 	if lease {
 		cr.active = 1

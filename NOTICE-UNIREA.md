@@ -75,6 +75,10 @@ Changes made by Unirea Cloud, starting 7 November 2026:
   pieces, by its NTFS runs, so a file scattered over the disk is read ahead
   too; the window counts different blocks, and bytes past the initialized
   size are not loaded.
+- **New backups open in the explorer after a pause** (24 December 2026): the
+  console closes an idle repository together with its volumes, and loads the
+  index again when a newer backup needs it (reading only); before, the first
+  visit after a pause used the old index and the new backup did not open.
 - **Backups that end well and hold what they say** (23 December 2026):
   - the page, swap and hibernation files are left out without a warning, in
     file backups too; Windows makes them again;
